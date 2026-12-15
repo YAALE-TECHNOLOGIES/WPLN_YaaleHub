@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import api from '../api/api';
 import {
-    ArrowLeft, HelpCircle
+    ArrowLeft, HelpCircle, Clock, CheckCircle2
 } from 'lucide-react';
 
 const ResultPage = () => {
@@ -60,17 +60,41 @@ const ResultPage = () => {
     return (
         <div className="result-v2 light-theme">
             <header className="v2-header">
-                <button onClick={() => navigate('/')} className="back-link">
-                    <ArrowLeft size={18} /> Exit Report
+                <button onClick={() => navigate('/dashboard')} className="back-link">
+                    <ArrowLeft size={18} /> Back to Dashboard
                 </button>
                 <div className="module-title-box">
-                    <span className="mod-label">Assessment Report</span>
+                    <span className="mod-label">{result.is_published ? 'Assessment Report' : 'Submission Status'}</span>
                     <h2 className="mod-name">{result.module_name}</h2>
                 </div>
-                <div style={{ width: '100px' }}></div>
+                <div style={{ width: '140px' }}></div>
             </header>
 
             <main className="v2-content">
+                {!result.is_published ? (
+                    <div className="bc-result-card pending-publish-card animate-slide-up">
+                        <div style={{ padding: '48px 36px', textAlign: 'center' }}>
+                            <div style={{ width: '72px', height: '72px', borderRadius: '50%', background: '#eaf5f5', color: '#007373', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: '20px' }}>
+                                <Clock size={36} />
+                            </div>
+                            <h2 style={{ margin: '0 0 12px 0', fontSize: '26px', fontWeight: '800', color: '#0f172a' }}>
+                                Assessment Submitted — Pending Review
+                            </h2>
+                            <p style={{ margin: '0 auto 28px auto', maxWidth: '520px', color: '#475569', fontSize: '16px', lineHeight: 1.6 }}>
+                                Your <strong>{result.module_name}</strong> assessment has been submitted successfully.
+                                Results and proficiency levels will be visible once reviewed and published by the administrator.
+                            </p>
+                            <div style={{ display: 'flex', gap: '14px', justifyContent: 'center', flexWrap: 'wrap' }}>
+                                <button onClick={() => navigate('/dashboard')} className="btn-secondary" style={{ marginTop: 0 }}>
+                                    Go to My Results
+                                </button>
+                                <button onClick={() => navigate('/')} className="btn-outline-teal">
+                                    Return Home
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                ) : (
                 <div className="bc-result-card animate-slide-up">
                     <div className="bc-table-wrapper">
                         <table className="bc-table">
@@ -91,11 +115,13 @@ const ResultPage = () => {
                                                 {matchedLevel}
                                             </span>
                                         </div>
-                                    </td>                                </tr>
+                                    </td>
+                                </tr>
                             </tbody>
                         </table>
                     </div>
                 </div>
+                )}
             </main>
 
             <style>{`
@@ -334,6 +360,22 @@ const ResultPage = () => {
 .btn-secondary:hover{
     transform:translateY(-2px);
     box-shadow:0 10px 25px rgba(0, 115, 115,.22);
+}
+
+.btn-outline-teal{
+    padding:14px 28px;
+    border:1.5px solid #007373;
+    border-radius:14px;
+    background:white;
+    color:#007373;
+    font-weight:700;
+    cursor:pointer;
+    transition:.25s;
+}
+
+.btn-outline-teal:hover{
+    background:#eaf5f5;
+    transform:translateY(-2px);
 }
 
 /* MOBILE */

@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useToast } from '../context/ToastContext';
-import { Loader2, Check, RotateCcw } from 'lucide-react';
+import { Loader2, Check, RotateCcw, Search, X } from 'lucide-react';
 import api from '../api/api';
 
 const QUESTION_SETS = ['set1', 'set2', 'set3', 'set4', 'set5', 'set6', 'set7', 'set8', 'set9', 'set10'];
@@ -27,29 +27,43 @@ const AllocateSet = () => {
   const [pageSize, setPageSize] = useState(10);
   const [totalPages, setTotalPages] = useState(1);
   const [totalCount, setTotalCount] = useState(0);
+  const searchInputRef = useRef(null);
+  const fetchAbortRef = useRef(null);
+  const fetchIdRef = useRef(0);
 
   useEffect(() => {
+    if (search === debouncedSearch) return;
     const handler = setTimeout(() => {
       setDebouncedSearch(search);
       setPage(1);
     }, 300);
     return () => clearTimeout(handler);
-  }, [search]);
+  }, [search, debouncedSearch]);
 
   useEffect(() => {
     fetchCandidates();
+    return () => {
+      if (fetchAbortRef.current) fetchAbortRef.current.abort();
+    };
   }, [page, pageSize, debouncedSearch]);
 
   const fetchCandidates = async () => {
+    if (fetchAbortRef.current) fetchAbortRef.current.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    const requestId = ++fetchIdRef.current;
+
     setLoading(true);
     try {
       const res = await api.get('/admin/candidate-evaluations', {
+        signal: controller.signal,
         params: {
           page,
           page_size: pageSize,
           search: debouncedSearch
         }
       });
+      if (requestId !== fetchIdRef.current) return;
       const data = res.data?.items || res.data || [];
       setCandidates(data);
       setTotalCount(res.data?.total || data.length || 0);
@@ -59,10 +73,13 @@ const AllocateSet = () => {
         initialAllocations[candidate.user_id] = candidate.assigned_set || 'set1';
       });
       setAllocations(initialAllocations);
-    } catch {
+    } catch (err) {
+      if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError') return;
       showToast('Failed to load candidate allocations', 'error');
     } finally {
-      setLoading(false);
+      if (requestId === fetchIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -111,27 +128,48 @@ const AllocateSet = () => {
           <div>
             <h3>Candidate Allocation</h3>
           </div>
-          <div style={{ minWidth: '280px', width: '100%', maxWidth: '360px' }}>
+          <div
+            className="allocate-search-box"
+            onClick={() => searchInputRef.current?.focus()}
+          >
+            <Search size={18} style={{ color: '#64748b', flexShrink: 0 }} />
             <input
+              ref={searchInputRef}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search by candidate name or email"
-              style={{ width: '100%', padding: '12px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', outline: 'none', fontSize: '14px' }}
             />
+            {loading && <Loader2 size={16} className="animate-spin" style={{ color: '#007373', flexShrink: 0 }} />}
+            {search && !loading && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSearch('');
+                  setDebouncedSearch('');
+                  setPage(1);
+                  searchInputRef.current?.focus();
+                }}
+                style={{ background: 'none', border: 'none', color: '#94a3b8', padding: '2px', display: 'flex', alignItems: 'center', cursor: 'pointer' }}
+                title="Clear search"
+              >
+                <X size={15} />
+              </button>
+            )}
           </div>
         </div>
 
-        {loading ? (
+        {loading && candidates.length === 0 ? (
           <div style={{ padding: '40px 0', textAlign: 'center' }}>
             <Loader2 className="animate-spin" size={24} />
           </div>
-        ) : candidates.length === 0 ? (
+        ) : !loading && candidates.length === 0 ? (
           <div style={{ padding: '40px 0', textAlign: 'center', color: '#475569' }}>
             No candidates found.
           </div>
         ) : (
           <div style={{ overflowX: 'auto' }}>
-            <table className="admin-table" style={{ width: '100%', minWidth: '760px', borderCollapse: 'collapse' }}>
+            <table className="admin-table" style={{ width: '100%', minWidth: '760px', borderCollapse: 'collapse', opacity: loading ? 0.55 : 1, transition: 'opacity 0.15s ease' }}>
               <thead>
                 <tr>
                   <th style={{ textAlign: 'left', minWidth: '200px', width: '200px' }}>Candidate Name</th>
@@ -278,11 +316,10 @@ const AllocateSet = () => {
           </div>
         )}
       </section>
-    </div>
-  );
-};
-
       <style>{`
+        .allocate-search-box { display: flex; align-items: center; gap: 10px; min-width: 280px; width: 100%; max-width: 360px; height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid #cbd5e1; background: #fff; cursor: text; transition: all 0.2s; }
+        .allocate-search-box:focus-within { border-color: #007373; box-shadow: 0 0 0 4px rgba(0, 115, 115, 0.1); }
+        .allocate-search-box input { border: none !important; outline: none !important; box-shadow: none !important; background: transparent; padding: 8px 0; width: 100%; font-size: 14px; color: #1e293b; }
         .pagination-footer { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; border-top: 1px solid #f1f5f9; background: #ffffff; flex-wrap: wrap; gap: 16px; }
         .pagination-info { font-size: 14px; color: #64748b; }
         .pagination-controls { display: flex; align-items: center; gap: 8px; }
@@ -296,4 +333,8 @@ const AllocateSet = () => {
         .page-size-selector select { padding: 6px 12px; border-radius: 8px; border: 1px solid #e2e8f0; background: #f8fafc; font-size: 14px; color: #1e293b; cursor: pointer; outline: none; transition: all 0.2s; }
         .page-size-selector select:focus { border-color: #007373; background: white; }
       `}</style>
+    </div>
+  );
+};
+
 export default AllocateSet;

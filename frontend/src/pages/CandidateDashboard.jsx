@@ -66,7 +66,12 @@ const CandidateDashboard = () => {
   const getStatus = (moduleId) => {
     const attempt = getLatestAttempt(moduleId);
     if (!attempt) return { text: 'Not Attempted', color: '#64748b', icon: null };
-    if (attempt.status === 'COMPLETED') return { text: 'Completed', color: '#10b981', icon: <CheckCircle2 size={16} />, variant: 'completed' };
+    if (attempt.status === 'COMPLETED') {
+      if (attempt.is_published) {
+        return { text: 'Completed', color: '#10b981', icon: <CheckCircle2 size={16} />, variant: 'completed' };
+      }
+      return { text: 'Pending Review', color: '#007373', icon: <Clock size={16} />, variant: 'pending' };
+    }
     if (attempt.status === 'IN_PROGRESS') return { text: 'Attempted', color: '#d97706', icon: <Clock size={16} />, variant: 'attempted' };
     return { text: 'Not Attempted', color: '#64748b', icon: null };
   };
@@ -132,13 +137,15 @@ const CandidateDashboard = () => {
           {modules.map((m) => {
             const attempt = getLatestAttempt(m.id);
             const status = getStatus(m.id);
-            const isCompleted = status.text === 'Completed';
-            const isAttempted = status.text === 'Attempted';
+            const isCompleted = attempt?.status === 'COMPLETED';
+            const isPublished = Boolean(isCompleted && attempt?.is_published);
+            const isPendingPublish = Boolean(isCompleted && !attempt?.is_published);
+            const isAttempted = attempt?.status === 'IN_PROGRESS';
             const isLocked = isCompleted || isAttempted;
             
-            // Find matched proficiency level
+            // Find matched proficiency level (only when published)
             let matchedLevel = 'N/A';
-            if (attempt && attempt.status === 'COMPLETED' && m.proficiency_mapping && Array.isArray(m.proficiency_mapping)) {
+            if (isPublished && m.proficiency_mapping && Array.isArray(m.proficiency_mapping)) {
               const attemptScore = parseFloat(attempt.total_score || 0);
               for (const rule of m.proficiency_mapping) {
                 const min = parseFloat(rule.min);
@@ -151,7 +158,7 @@ const CandidateDashboard = () => {
             }
 
             return (
-              <div key={m.id} className={`result-card card ${isCompleted ? 'completed' : ''} ${isAttempted ? 'attempted' : ''}`}>
+              <div key={m.id} className={`result-card card ${isPublished ? 'completed' : ''} ${isPendingPublish ? 'pending-review' : ''} ${isAttempted ? 'attempted' : ''}`}>
                 <div className="card-header">
                    <div className="mod-info">
                        <div className="mod-icon-box">{getModuleIcon(m.name)}</div>
@@ -160,7 +167,7 @@ const CandidateDashboard = () => {
                 </div>
 
                 <div className="card-body">
-                   {isCompleted ? (
+                   {isPublished ? (
                        <div className="result-details">
                            <div className="bc-card-stats">
                                <div className="bc-stat-row">
@@ -172,7 +179,24 @@ const CandidateDashboard = () => {
                                    <span className="bc-stat-level">{matchedLevel}</span>
                                </div>
                            </div>
+                           <button onClick={() => navigate(`/results/${attempt.id}`)} className="btn-view-report">
+                               View Detailed Report <ChevronRight size={16} />
+                           </button>
                        </div>
+                  ) : isPendingPublish ? (
+                      <div className="unattempted-state">
+                          <div className="state-meta pending-meta">
+                             <span style={{color: '#007373', display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '700', fontSize: '14px'}}>
+                                 <Clock size={16} /> Completed
+                             </span>
+                             <span style={{color: '#005959', fontSize: '13px', fontWeight: '700'}}>
+                                 Pending Review
+                             </span>
+                          </div>
+                          <div className="pending-note">
+                            Your assessment has been submitted and is awaiting administrator review. Your results will appear here once published.
+                          </div>
+                      </div>
                   ) : isAttempted ? (
                       <div className="unattempted-state">
                           <div className="state-meta attempted-meta">
@@ -417,6 +441,24 @@ const CandidateDashboard = () => {
         }
         .result-card.completed {
            border-color: #b8dede;
+        }
+        .result-card.pending-review {
+           border-color: #b8dede;
+           background: linear-gradient(to bottom right, #ffffff, #f0fdfa);
+        }
+        .state-meta.pending-meta {
+           background: #eaf5f5;
+           border-color: #99d5d5;
+        }
+        .pending-note {
+           padding: 14px 16px;
+           border-radius: 12px;
+           background: #f0fdfa;
+           border: 1px solid #cceeee;
+           color: #005959;
+           font-size: 14px;
+           font-weight: 600;
+           line-height: 1.5;
         }
         .result-card.attempted {
            border-color: #fcd34d;

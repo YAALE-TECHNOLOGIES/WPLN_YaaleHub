@@ -1,10 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import api, { BASE_URL } from '../api/api';
 import {
    Users, Search, Calendar, Book,
    CheckCircle, Clock, ChevronRight, Edit2,
    Lock, ArrowLeft, Loader2, Play, Download,
-   Filter, ChevronDown
+   Filter, ChevronDown, Send, Unlock, XCircle, X
 } from 'lucide-react';
 import { useToast } from '../context/ToastContext';
 
@@ -33,27 +33,41 @@ const ResultEvaluation = () => {
    const [manualMarks, setManualMarks] = useState({}); // question_id -> true (correct) | false (incorrect) | null
    const [comments, setComments] = useState('');
    const [isSaving, setIsSaving] = useState(false);
+   const [publishingId, setPublishingId] = useState(null);
    const [showFilterDropdown, setShowFilterDropdown] = useState(false);
+   const searchInputRef = useRef(null);
+   const fetchAbortRef = useRef(null);
+   const fetchIdRef = useRef(0);
 
    // Search input debouncer (300ms)
    useEffect(() => {
+      if (search === debouncedSearch) return;
       const handler = setTimeout(() => {
          setDebouncedSearch(search);
          setPage(1);
       }, 300);
       return () => clearTimeout(handler);
-   }, [search]);
+   }, [search, debouncedSearch]);
 
    useEffect(() => {
       if (view === 'list') {
          fetchAttempts();
       }
+      return () => {
+         if (fetchAbortRef.current) fetchAbortRef.current.abort();
+      };
    }, [view, timeFilter, page, pageSize, debouncedSearch]);
 
    const fetchAttempts = async () => {
+      if (fetchAbortRef.current) fetchAbortRef.current.abort();
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+      const requestId = ++fetchIdRef.current;
+
       setLoading(true);
       try {
          const res = await api.get('/admin/candidate-evaluations', {
+            signal: controller.signal,
             params: { 
                time_range: timeFilter,
                page,
@@ -61,6 +75,7 @@ const ResultEvaluation = () => {
                search: debouncedSearch
             }
          });
+         if (requestId !== fetchIdRef.current) return;
          
          if (res.data && typeof res.data === 'object' && 'items' in res.data) {
             setAttempts(res.data.items);
@@ -72,9 +87,12 @@ const ResultEvaluation = () => {
             setTotalPages(1);
          }
       } catch (err) {
+         if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError') return;
          console.error(err);
       } finally {
-         setLoading(false);
+         if (requestId === fetchIdRef.current) {
+            setLoading(false);
+         }
       }
    };
 
@@ -104,29 +122,29 @@ const ResultEvaluation = () => {
          const initialScores = {};
          const initialManual = {};
          res.data.answers.forEach(a => {
-            initialScores[a.question_id] = a.marks_obtained || 0;
+            initialScores[a.question_id] = a.marks_obtained ?? 0;
             // Load persistent evaluation_status (correct/wrong)
-            if (a.evaluation_status) {
+            if (a.evaluation_status === 'correct' || a.evaluation_status === 'wrong') {
                initialManual[a.question_id] = a.evaluation_status === 'correct';
             } else {
-               // Default for auto-evaluated if no manual override yet
                const isAutoEval = ['MCQ', 'AUDIO_MCQ', 'DRAG_DROP_ORDERING', 'DRAG_DROP_SLOTS'].includes(a.question_type);
                if (isAutoEval) {
                   if (['MCQ', 'AUDIO_MCQ'].includes(a.question_type)) {
-                     const isCorrect = a.selected_option_text === a.correct_option_text;
+                     const isCorrect = Boolean(a.selected_option_text && a.selected_option_text === a.correct_option_text);
                      initialManual[a.question_id] = isCorrect;
                   } else {
-                     // For D&D, check if marks_obtained matches max marks
-                     initialManual[a.question_id] = (a.marks_obtained >= a.question_marks);
+                     initialManual[a.question_id] = ((a.marks_obtained || 0) >= a.question_marks && a.question_marks > 0);
                   }
                } else {
-                  initialManual[a.question_id] = null;
+                  const maxQ = parseFloat(a.question_marks || 0);
+                  const obt = parseFloat(a.marks_obtained || 0);
+                  initialManual[a.question_id] = maxQ > 0 ? obt >= (maxQ * 0.5) : null;
                }
             }
          });
          setScores(initialScores);
          setManualMarks(initialManual);
-         setComments('');
+         setComments(res.data.evaluator_comments || '');
          setView('eval');
       } catch (err) {
          showToast('Failed to load attempt details', 'error');
@@ -135,36 +153,112 @@ const ResultEvaluation = () => {
       }
    };
 
-   if (loading) return (
+   if (loading && view !== 'list') return (
       <div className="loading-state-centered">
          <Loader2 className="animate-spin" size={40} color="#007373" />
          <p>Preparing evaluation details...</p>
       </div>
    );
 
-   const submitEvaluation = async (lock = false) => {
+   const refreshCandidateDetail = async (userId) => {
+      const res = await api.get(`/admin/candidate-results/${userId}`);
+      setSelectedCandidate(prev => prev ? { ...prev, results: res.data.results } : prev);
+   };
+
+   const handleToggleCandidatePublish = async (publish) => {
+      if (!selectedCandidate) return;
+      setPublishingId('all');
+      try {
+         const endpoint = publish
+            ? `/admin/publish-results/${selectedCandidate.id}`
+            : `/admin/unpublish-results/${selectedCandidate.id}`;
+         const res = await api.post(endpoint);
+         showToast(res.data?.message || (publish ? 'Results published to candidate' : 'Results unpublished'), 'success');
+         await refreshCandidateDetail(selectedCandidate.id);
+      } catch (err) {
+         showToast(err.response?.data?.detail || 'Failed to update publish status', 'error');
+      } finally {
+         setPublishingId(null);
+      }
+   };
+
+   const handleToggleAttemptPublish = async (attemptId, publish) => {
+      setPublishingId(attemptId);
+      try {
+         const endpoint = publish
+            ? `/admin/publish-attempt/${attemptId}`
+            : `/admin/unpublish-attempt/${attemptId}`;
+         const res = await api.post(endpoint);
+         showToast(res.data?.message || (publish ? 'Module result published' : 'Module result unpublished'), 'success');
+         if (selectedCandidate) {
+            await refreshCandidateDetail(selectedCandidate.id);
+         }
+         if (view === 'eval' && selectedAttempt?.id === attemptId) {
+            await handleModuleClick(attemptId);
+         }
+      } catch (err) {
+         showToast(err.response?.data?.detail || 'Failed to update publish status', 'error');
+      } finally {
+         setPublishingId(null);
+      }
+   };
+
+   const handleUnlockAttempt = async (attemptId) => {
       setIsSaving(true);
       try {
-         // Convert boolean manualMarks to API statuses
+         await api.post(`/admin/unlock-attempt/${attemptId}`);
+         showToast('Attempt unlocked for editing', 'info');
+         await handleModuleClick(attemptId);
+         if (selectedCandidate) {
+            await refreshCandidateDetail(selectedCandidate.id);
+         }
+      } catch (err) {
+         showToast(err.response?.data?.detail || 'Failed to unlock attempt', 'error');
+      } finally {
+         setIsSaving(false);
+      }
+   };
+
+   const submitEvaluation = async (lock = false, publish = false) => {
+      setIsSaving(true);
+      try {
+         // Normalize scores and convert boolean manualMarks to API statuses
+         const normalizedScores = {};
+         Object.entries(scores).forEach(([qid, val]) => {
+            const parsed = parseFloat(val);
+            normalizedScores[qid] = isNaN(parsed) ? 0 : parsed;
+         });
+
          const apiManualMarks = {};
          Object.entries(manualMarks).forEach(([qid, val]) => {
             if (val !== null) apiManualMarks[qid] = val ? 'correct' : 'wrong';
          });
 
-         await api.post(`/admin/evaluate/${selectedAttempt.id}`, {
-            scores,
+         const evalRes = await api.post(`/admin/evaluate/${selectedAttempt.id}`, {
+            scores: normalizedScores,
             manual_marks: apiManualMarks,
             comments,
-            is_locked: lock
+            is_locked: publish ? true : lock,
+            publish
          });
-         showToast(lock ? 'Evaluation finalized and locked' : 'Evaluation saved as draft', lock ? 'success' : 'info');
-         // If we came from detail view, go back there
+         showToast(
+            publish
+               ? 'Evaluation saved & published to candidate!'
+               : (lock ? 'Evaluation finalized and locked' : 'Changes saved (unpublished)'),
+            publish || lock ? 'success' : 'info'
+         );
          if (selectedCandidate) {
-            const res = await api.get(`/admin/candidate-results/${selectedCandidate.id}`);
-            setSelectedCandidate({ ...selectedCandidate, results: res.data.results });
-            setView('detail');
+            await refreshCandidateDetail(selectedCandidate.id);
+         }
+         if (publish || lock) {
+            setView(selectedCandidate ? 'detail' : 'list');
          } else {
-            setView('list');
+            setSelectedAttempt(prev => prev ? {
+               ...prev,
+               total_score: evalRes.data?.score ?? prev.total_score,
+               is_passed: evalRes.data?.passed ?? prev.is_passed,
+               evaluator_comments: comments
+            } : prev);
          }
       } catch (err) {
          const detail = err.response?.data?.detail;
@@ -184,9 +278,31 @@ const ResultEvaluation = () => {
          <div className="module-header">
             <h2>Result Evaluation</h2>
             <div className="filters">
-               <div className="search-box">
-                  <Search size={18} />
-                  <input placeholder="Search candidate..." value={search} onChange={e => setSearch(e.target.value)} />
+               <div className="search-box" onClick={() => searchInputRef.current?.focus()}>
+                  <Search size={18} style={{ color: '#64748b', flexShrink: 0 }} />
+                  <input
+                     ref={searchInputRef}
+                     placeholder="Search candidate..."
+                     value={search}
+                     onChange={e => setSearch(e.target.value)}
+                  />
+                  {loading && <Loader2 size={16} className="animate-spin" style={{ color: '#007373', flexShrink: 0 }} />}
+                  {search && !loading && (
+                     <button
+                        type="button"
+                        onClick={(e) => {
+                           e.stopPropagation();
+                           setSearch('');
+                           setDebouncedSearch('');
+                           setPage(1);
+                           searchInputRef.current?.focus();
+                        }}
+                        style={{ background: 'none', border: 'none', color: '#94a3b8', padding: '2px', display: 'flex', alignItems: 'center', cursor: 'pointer' }}
+                        title="Clear search"
+                     >
+                        <X size={15} />
+                     </button>
+                  )}
                </div>
                <div className="premium-dropdown" onClick={() => setShowFilterDropdown(!showFilterDropdown)}>
                   <Filter size={16} className="p-icon" />
@@ -216,13 +332,23 @@ const ResultEvaluation = () => {
                      <th>Candidate</th>
                      <th>Last Activity</th>
                      <th>Progress</th>
+                     <th>Publish Status</th>
                      <th>Actions</th>
                   </tr>
                </thead>
-               <tbody>
-                  {attempts.length === 0 ? (
+               <tbody style={{ opacity: loading && attempts.length > 0 ? 0.55 : 1, transition: 'opacity 0.15s ease' }}>
+                  {loading && attempts.length === 0 ? (
                      <tr>
-                        <td colSpan={4} style={{ textAlign: 'center', padding: '48px 0', color: '#64748b' }}>
+                        <td colSpan={5} style={{ textAlign: 'center', padding: '48px 0', color: '#64748b' }}>
+                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', fontWeight: 600 }}>
+                              <Loader2 className="animate-spin" size={20} color="#007373" />
+                              <span>Loading candidates...</span>
+                           </div>
+                        </td>
+                     </tr>
+                  ) : attempts.length === 0 ? (
+                     <tr>
+                        <td colSpan={5} style={{ textAlign: 'center', padding: '48px 0', color: '#64748b' }}>
                            No candidate evaluations found.
                         </td>
                      </tr>
@@ -256,8 +382,19 @@ const ResultEvaluation = () => {
                               </div>
                            </td>
                            <td>
+                              {a.completed_modules === 0 ? (
+                                 <span className="pending-tag">No Submissions</span>
+                              ) : a.is_published ? (
+                                 <span className="pub-tag"><CheckCircle size={13} /> Published ({a.published_modules ?? a.completed_modules}/{a.completed_modules})</span>
+                              ) : (
+                                 <span className="status-tag action_required">
+                                    Pending Publish ({a.pending_publish_count ?? a.completed_modules})
+                                 </span>
+                              )}
+                           </td>
+                           <td>
                               <button onClick={() => handleCandidateClickFromAttempt({ user_id: a.user_id, candidate_name: a.candidate_name, candidate_email: a.candidate_email })} className="btn-secondary">
-                                 View Evaluation <ChevronRight size={16} />
+                                 {a.pending_publish_count > 0 ? 'Review & Publish' : 'View Evaluation'} <ChevronRight size={16} />
                               </button>
                            </td>
                         </tr>
@@ -332,9 +469,9 @@ const ResultEvaluation = () => {
         .eval-module { padding: 40px; }
         .module-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 30px; }
         .filters { display: flex; gap: 16px; align-items: center; }
-        .search-box { display: flex; align-items: center; background: white; border: 1px solid var(--border); border-radius: 12px; padding: 0 12px; height: 46px; transition: all 0.2s; }
+        .search-box { display: flex; align-items: center; gap: 6px; background: white; border: 1px solid var(--border); border-radius: 12px; padding: 0 12px; height: 46px; min-width: 260px; cursor: text; transition: all 0.2s; }
         .search-box:focus-within { border-color: #007373; box-shadow: 0 0 0 4px rgba(0, 115, 115, 0.1); }
-        .search-box input { border: none; padding: 10px; outline: none; background: transparent; }
+        .search-box input { border: none !important; padding: 10px 4px; outline: none !important; box-shadow: none !important; background: transparent; width: 100%; font-size: 14px; }
         
         .premium-dropdown { position: relative; display: flex; align-items: center; background: white; border: 1px solid var(--border); border-radius: 12px; padding: 0 16px; height: 46px; min-width: 200px; transition: all 0.2s; cursor: pointer; user-select: none; }
         .premium-dropdown:hover { border-color: #007373; background: #f8fafc; }
@@ -388,14 +525,27 @@ const ResultEvaluation = () => {
       </div>
    );
 
-   if (view === 'detail') return (
+   if (view === 'detail') {
+      const completedResults = (selectedCandidate.results || []).filter(r => r.status === 'COMPLETED');
+      const unpublishedCount = completedResults.filter(r => !r.is_published).length;
+      const allPublished = completedResults.length > 0 && unpublishedCount === 0;
+
+      return (
       <div className="detail-module fade-in">
          <style>{`
-            .candidate-hero { display: flex; justify-content: space-between; align-items: center; }
-            .hero-actions { display: flex; gap: 16px; align-items: center; }
-            .btn-publish { display: flex; align-items: center; gap: 8px; background: #007373 !important; color: white !important; border: none; padding: 12px 24px; border-radius: 12px; font-weight: 700; cursor: pointer; transition: all 0.2s; box-shadow: 0 4px 12px rgba(0, 115, 115,0.2); }
-            .btn-publish:hover { background: #005959 !important; transform: translateY(-2px); box-shadow: 0 8px 16px rgba(0, 115, 115,0.3); }
-            .published-badge { display: flex; align-items: center; gap: 8px; background: #f0fdf4; color: #16a34a; padding: 10px 20px; border-radius: 12px; font-weight: 700; font-size: 14px; border: 1px solid #dcfce7; }
+            .candidate-hero { display: flex; justify-content: space-between; align-items: center; gap: 20px; flex-wrap: wrap; }
+            .hero-actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+            .btn-publish { display: inline-flex; align-items: center; gap: 8px; background: #007373 !important; color: white !important; border: none; padding: 11px 20px; border-radius: 12px; font-weight: 700; font-size: 14px; cursor: pointer; transition: all 0.2s; box-shadow: 0 4px 12px rgba(0, 115, 115,0.2); }
+            .btn-publish:hover:not(:disabled) { background: #005959 !important; transform: translateY(-1px); box-shadow: 0 8px 16px rgba(0, 115, 115,0.3); }
+            .btn-publish:disabled { opacity: 0.6; cursor: not-allowed; }
+            .btn-unpublish { display: inline-flex; align-items: center; gap: 6px; background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa; padding: 10px 16px; border-radius: 12px; font-weight: 700; font-size: 13px; cursor: pointer; transition: all 0.2s; }
+            .btn-unpublish:hover:not(:disabled) { background: #ffedd5; }
+            .published-badge { display: inline-flex; align-items: center; gap: 8px; background: #f0fdf4; color: #16a34a; padding: 10px 18px; border-radius: 12px; font-weight: 700; font-size: 14px; border: 1px solid #dcfce7; }
+            .pending-pub-badge { display: inline-flex; align-items: center; gap: 6px; background: #fffbeb; color: #b45309; padding: 8px 14px; border-radius: 12px; font-weight: 700; font-size: 13px; border: 1px solid #fde68a; }
+            .card-actions-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+            .mod-pub-pill { font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; display: inline-flex; align-items: center; gap: 4px; }
+            .mod-pub-pill.live { background: #f0fdf4; color: #16a34a; border: 1px solid #bbf7d0; }
+            .mod-pub-pill.pending { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
          `}</style>
          <button onClick={() => setView('list')} className="back-btn"><ArrowLeft size={18} /> Back to List</button>
 
@@ -405,7 +555,32 @@ const ResultEvaluation = () => {
                <p>{selectedCandidate.email} • Candidate ID: #{selectedCandidate.id}</p>
             </div>
             <div className="hero-actions">
-               <span className="published-badge"><CheckCircle size={18} /> Evaluation Live</span>
+               {completedResults.length === 0 ? (
+                  <span className="pending-pub-badge"><Clock size={16} /> No Completed Modules</span>
+               ) : allPublished ? (
+                  <>
+                     <span className="published-badge"><CheckCircle size={18} /> All Results Published</span>
+                     <button
+                        onClick={() => handleToggleCandidatePublish(false)}
+                        className="btn-unpublish"
+                        disabled={publishingId !== null}
+                     >
+                        <XCircle size={16} /> Unpublish All
+                     </button>
+                  </>
+               ) : (
+                  <>
+                     <span className="pending-pub-badge"><Clock size={16} /> {unpublishedCount} Pending Publish</span>
+                     <button
+                        onClick={() => handleToggleCandidatePublish(true)}
+                        className="btn-publish"
+                        disabled={publishingId !== null}
+                     >
+                        {publishingId === 'all' ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />}
+                        Publish All Results
+                     </button>
+                  </>
+               )}
             </div>
          </div>
 
@@ -419,9 +594,16 @@ const ResultEvaluation = () => {
                      <div className="res-header">
                         <h3>{modName}</h3>
                         {attempt && (
-                           <span className={`status-tag ${attempt.status.toLowerCase()}`}>
-                              {isAttempted ? 'ATTEMPTED' : attempt.status}
-                           </span>
+                           <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                              {isCompleted && (
+                                 <span className={`mod-pub-pill ${attempt.is_published ? 'live' : 'pending'}`}>
+                                    {attempt.is_published ? 'Published' : 'Pending Publish'}
+                                 </span>
+                              )}
+                              <span className={`status-tag ${attempt.status.toLowerCase()}`}>
+                                 {isAttempted ? 'ATTEMPTED' : attempt.status}
+                              </span>
+                           </div>
                         )}
                      </div>
 
@@ -429,14 +611,34 @@ const ResultEvaluation = () => {
                         <div className="res-body">
                            <div className="score-display">
                               <span className="score-val">{parseFloat(attempt.score || 0)}</span>
-                              <span className="score-label">Points</span>
+                              <span className="score-label">
+                                 {attempt.total_possible > 0 ? `/ ${attempt.total_possible} Marks` : 'Points'}
+                              </span>
                            </div>
 
-
-
-                           <button onClick={() => handleModuleClick(attempt.id)} className="btn-primary">
-                              {attempt.is_locked ? 'View Evaluation' : 'Evaluate'}
-                           </button>
+                           <div className="card-actions-row">
+                              <button onClick={() => handleModuleClick(attempt.id)} className="btn-primary">
+                                 {attempt.is_published ? 'View Evaluation' : 'Review & Edit'}
+                              </button>
+                              {attempt.is_published ? (
+                                 <button
+                                    onClick={() => handleToggleAttemptPublish(attempt.id, false)}
+                                    className="btn-unpublish"
+                                    disabled={publishingId !== null}
+                                 >
+                                    {publishingId === attempt.id ? <Loader2 size={14} className="animate-spin" /> : 'Unpublish'}
+                                 </button>
+                              ) : (
+                                 <button
+                                    onClick={() => handleToggleAttemptPublish(attempt.id, true)}
+                                    className="btn-publish"
+                                    style={{ padding: '10px 16px', fontSize: '13px' }}
+                                    disabled={publishingId !== null}
+                                 >
+                                    {publishingId === attempt.id ? <Loader2 size={14} className="animate-spin" /> : <><Send size={14} /> Publish</>}
+                                 </button>
+                              )}
+                           </div>
                         </div>
                      ) : isAttempted ? (
                         <div className="res-body">
@@ -470,7 +672,7 @@ const ResultEvaluation = () => {
          .mod-result-card.has-data { border-color: #eaf5f5; }
          .mod-result-card.completed { border-color: #dcfce7; background: linear-gradient(to bottom right, #ffffff, #f0fdf4); }
          .mod-result-card.attempted { border-color: #fde68a; background: linear-gradient(to bottom right, #ffffff, #fffbeb); }
-         .res-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; }
+         .res-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; gap: 8px; flex-wrap: wrap; }
          .score-display { margin-bottom: 20px; }
          .score-val { font-size: 32px; font-weight: 700; color: var(--primary); }
          .score-label { font-size: 14px; color: var(--secondary); margin-left: 8px; }
@@ -480,10 +682,14 @@ const ResultEvaluation = () => {
          .res-empty { text-align: center; color: var(--secondary); opacity: 0.6; padding: 20px 0; }
        `}</style>
       </div>
-   );
+      );
+   }
 
    if (view === 'eval') {
-      const liveTotal = Object.values(scores).reduce((acc, score) => acc + (parseFloat(score) || 0), 0);
+      const liveTotal = Math.round(
+         Object.values(scores).reduce((acc, score) => acc + (parseFloat(score) || 0), 0) * 100
+      ) / 100;
+      const canEdit = !selectedAttempt.is_published && !selectedAttempt.is_locked;
 
       return (
          <div className="evaluation-module fade-in">
@@ -501,44 +707,100 @@ const ResultEvaluation = () => {
                <p>Candidate: {selectedAttempt.candidate}</p>
             </div>
             <div className="eval-actions">
-               {!selectedAttempt.is_locked && (
+               {selectedAttempt.is_published ? (
                   <>
-                     <button className="btn-secondary" onClick={() => submitEvaluation(false)} disabled={isSaving}>Save Draft</button>
-                     <button className="btn-primary" onClick={() => submitEvaluation(true)} disabled={isSaving}>
-                        {isSaving ? <Loader2 className="animate-spin" /> : 'Final Submit & Lock'}
+                     <span className="published-badge-eval"><CheckCircle size={16} /> Published (Visible to Candidate)</span>
+                     <button
+                        className="btn-unpublish-eval"
+                        onClick={() => handleToggleAttemptPublish(selectedAttempt.id, false)}
+                        disabled={publishingId !== null || isSaving}
+                     >
+                        {publishingId === selectedAttempt.id ? <Loader2 size={16} className="animate-spin" /> : 'Unpublish to Edit'}
+                     </button>
+                  </>
+               ) : selectedAttempt.is_locked ? (
+                  <>
+                     <span className="locked-badge"><Lock size={16} /> Result Locked</span>
+                     <button
+                        className="btn-secondary"
+                        onClick={() => handleUnlockAttempt(selectedAttempt.id)}
+                        disabled={isSaving}
+                     >
+                        <Unlock size={16} /> Unlock to Edit
+                     </button>
+                     <button
+                        className="btn-publish-eval"
+                        onClick={() => handleToggleAttemptPublish(selectedAttempt.id, true)}
+                        disabled={publishingId !== null || isSaving}
+                     >
+                        {publishingId === selectedAttempt.id ? <Loader2 size={16} className="animate-spin" /> : <><Send size={16} /> Publish Result</>}
+                     </button>
+                  </>
+               ) : (
+                  <>
+                     <button className="btn-secondary" onClick={() => submitEvaluation(false, false)} disabled={isSaving}>
+                        {isSaving ? 'Saving...' : 'Save Changes'}
+                     </button>
+                     <button className="btn-publish-eval" onClick={() => submitEvaluation(true, true)} disabled={isSaving}>
+                        {isSaving ? <Loader2 className="animate-spin" size={16} /> : <><Send size={16} /> Save & Publish</>}
                      </button>
                   </>
                )}
-               {selectedAttempt.is_locked && <span className="locked-badge"><Lock size={16} /> Result Locked</span>}
             </div>
          </div>
 
          <div className="score-eval-banner" style={{ background: 'linear-gradient(to right, #f8fafc, #eaf5f5)', padding: '20px', borderRadius: '12px', marginBottom: '30px', border: '1px solid #e2e8f0', display: 'flex', gap: '24px', alignItems: 'center' }}>
             <div style={{ flex: '1' }}>
-               <h4 style={{ fontSize: '13px', textTransform: 'uppercase', color: '#64748b', fontWeight: '800', marginBottom: '8px' }}>Performance Status</h4>
+               <h4 style={{ fontSize: '13px', textTransform: 'uppercase', color: '#64748b', fontWeight: '800', marginBottom: '8px' }}>
+                  {selectedAttempt.is_published ? 'Published Result' : 'Review Before Publish'}
+               </h4>
                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '8px' }}>
                   <span style={{ fontSize: '20px', fontWeight: '800', color: '#1e293b' }}>Evaluation Summary</span>
                </div>
-               <p style={{ fontSize: '14px', color: '#475569', margin: 0 }}>Reviewing the candidate's responses for the {selectedAttempt.module} module.</p>
+               <p style={{ fontSize: '14px', color: '#475569', margin: 0 }}>
+                  {selectedAttempt.is_published
+                     ? `This ${selectedAttempt.module} result is published and visible to the candidate.`
+                     : `Review responses, mark questions Correct or Wrong, or edit AI-generated Writing/Speaking scores before publishing.`}
+               </p>
             </div>
             <div style={{ textAlign: 'right', borderLeft: '1px solid #e2e8f0', paddingLeft: '24px' }}>
-               <div style={{ fontSize: '12px', color: '#64748b', fontWeight: '700', marginBottom: '4px' }}>LIVE RAW SCORE</div>
-               <div style={{ fontSize: '28px', fontWeight: '900', color: '#007373' }}>{liveTotal}</div>
+               <div style={{ fontSize: '12px', color: '#64748b', fontWeight: '700', marginBottom: '4px' }}>LIVE SCORE</div>
+               <div style={{ fontSize: '28px', fontWeight: '900', color: '#007373' }}>
+                  {liveTotal}
+                  {selectedAttempt.total_possible > 0 && (
+                     <span style={{ fontSize: '16px', color: '#64748b', fontWeight: '700' }}> / {selectedAttempt.total_possible}</span>
+                  )}
+               </div>
             </div>
          </div>
 
          <div className="answers-list">
-            {selectedAttempt.answers.map((ans, i) => (
-               <div key={i} className="ans-review-card card">
+            {selectedAttempt.answers.map((ans, i) => {
+               const currentScoreVal = scores[ans.question_id] !== undefined ? scores[ans.question_id] : (ans.marks_obtained ?? 0);
+               const isMarkedCorrect = manualMarks[ans.question_id] === true;
+               const isMarkedWrong = manualMarks[ans.question_id] === false;
+               const isAiPrompt = ['WRITING_PROMPT', 'SPEAKING_PROMPT'].includes(ans.question_type);
+
+               return (
+               <div key={ans.question_id || i} className="ans-review-card card">
                   <div className="ans-meta">
-                     <span className="q-label">Question {i + 1} ({ans.question_type})</span>
+                     <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                        <span className="q-label">Question {i + 1} ({ans.question_type})</span>
+                        {isMarkedCorrect && (
+                           <span style={{ fontSize: '11px', fontWeight: '800', color: '#16a34a', background: '#f0fdf4', padding: '3px 10px', borderRadius: '999px', border: '1px solid #bbf7d0' }}>
+                              ✓ Marked Correct
+                           </span>
+                        )}
+                        {isMarkedWrong && (
+                           <span style={{ fontSize: '11px', fontWeight: '800', color: '#ef4444', background: '#fef2f2', padding: '3px 10px', borderRadius: '999px', border: '1px solid #fecaca' }}>
+                              ✗ Marked Wrong
+                           </span>
+                        )}
+                     </div>
                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                         <span style={{ fontSize: '13px', color: '#64748b', fontWeight: '600' }}>Score:</span>
                          <span style={{ fontWeight: '800', fontSize: '15px', color: '#007373', background: '#eaf5f5', padding: '4px 12px', borderRadius: '8px' }}>
-                            {(() => {
-                               const currentObtained = scores[ans.question_id] !== undefined ? scores[ans.question_id] : (ans.marks_obtained || 0);
-                               return `${currentObtained} / ${ans.question_marks}`;
-                            })()}
+                            {`${currentScoreVal === '' ? 0 : currentScoreVal} / ${ans.question_marks}`}
                          </span>
                      </div>
                   </div>
@@ -556,6 +818,12 @@ const ResultEvaluation = () => {
                                  <a href={`${BASE_URL}/${ans.audio_response}`} className="dl-btn" download><Download size={14} /> Download Audio</a>
                               </>
                            ) : <p className="sub-text">No audio recorded</p>}
+                           {ans.transcribed_text && (
+                              <div className="writing-preview" style={{ marginTop: '10px', fontSize: '14px' }}>
+                                 <div style={{ fontSize: '11px', fontWeight: '800', color: '#64748b', textTransform: 'uppercase', marginBottom: '6px' }}>AI Transcript</div>
+                                 {ans.transcribed_text}
+                              </div>
+                           )}
                         </div>
                      ) : (ans.question_type === 'DRAG_DROP_ORDERING' || ans.question_type === 'DRAG_DROP_SLOTS') ? (
                         <div className="dd-ordering-preview">
@@ -602,7 +870,7 @@ const ResultEvaluation = () => {
                         <div className="mcq-preview">
                            <div className="selected-ans">
                               Candidate Selected: <strong>{ans.selected_option_text || 'No Answer'}</strong>
-                              {ans.selected_option_text === ans.correct_option_text ?
+                              {ans.selected_option_text && ans.selected_option_text === ans.correct_option_text ?
                                  <span className="correct-tag" style={{ marginLeft: '10px', color: '#16a34a', fontWeight: '800' }}>✓ CORRECT (Auto)</span> :
                                  <span className="incorrect-tag" style={{ marginLeft: '10px', color: '#ef4444', fontWeight: '800' }}>✗ INCORRECT (Auto)</span>
                               }
@@ -615,82 +883,115 @@ const ResultEvaluation = () => {
                         </div>
                      )}
 
-                     {/* UNIFIED MANUAL MARKING CONTROL */}
-                     {!selectedAttempt.is_locked && (
-                        <div className="manual-mark-ctrl" style={{ marginTop: '25px', paddingTop: '20px', borderTop: '1px solid #f1f5f9', display: 'flex', gap: '16px', alignItems: 'center' }}>
-                           <span style={{ fontWeight: '700', fontSize: '13px', color: '#64748b', textTransform: 'uppercase' }}>Correction:</span>
-                           <div className="protocol-btns" style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
-                              {['WRITING_PROMPT', 'SPEAKING_PROMPT'].includes(ans.question_type) ? (
+                     {/* UNIFIED MANUAL MARKING & SCORE EDIT CONTROL */}
+                     {canEdit && (
+                        <div className="manual-mark-ctrl" style={{ marginTop: '25px', paddingTop: '20px', borderTop: '1px solid #f1f5f9', display: 'flex', gap: '16px', alignItems: 'center', flexWrap: 'wrap' }}>
+                           <span style={{ fontWeight: '700', fontSize: '13px', color: '#64748b', textTransform: 'uppercase' }}>
+                              {isAiPrompt ? 'Edit AI Score / Override:' : 'Admin Override:'}
+                           </span>
+                           <div className="protocol-btns" style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
+                              {isAiPrompt && (
                                  <div className="score-ctrl" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                    <span style={{ fontSize: '14px', fontWeight: '600', color: '#475569' }}>Score:</span>
+                                    <span style={{ fontSize: '14px', fontWeight: '600', color: '#475569' }}>Marks:</span>
                                     <input 
                                        type="number" 
                                        min="0" 
                                        max={ans.question_marks}
                                        step="0.5"
-                                       value={scores[ans.question_id] !== undefined ? scores[ans.question_id] : (ans.marks_obtained || 0)}
+                                       value={currentScoreVal}
                                        onChange={(e) => {
-                                          let val = parseFloat(e.target.value);
-                                          if (isNaN(val)) val = 0;
+                                          const raw = e.target.value;
+                                          if (raw === '') {
+                                             setScores({ ...scores, [ans.question_id]: '' });
+                                             return;
+                                          }
+                                          let val = parseFloat(raw);
+                                          if (isNaN(val)) return;
                                           if (val > ans.question_marks) val = ans.question_marks;
                                           if (val < 0) val = 0;
                                           setScores({ ...scores, [ans.question_id]: val });
-                                          setManualMarks({ ...manualMarks, [ans.question_id]: val === ans.question_marks ? true : (val === 0 ? false : null) });
+                                          setManualMarks({ ...manualMarks, [ans.question_id]: ans.question_marks > 0 ? val >= (ans.question_marks * 0.5) : val > 0 });
+                                       }}
+                                       onBlur={() => {
+                                          if (scores[ans.question_id] === '' || scores[ans.question_id] === undefined) {
+                                             setScores({ ...scores, [ans.question_id]: 0 });
+                                             setManualMarks({ ...manualMarks, [ans.question_id]: false });
+                                          }
                                        }}
                                     />
                                     <span style={{ fontSize: '14px', color: '#64748b' }}>/ {ans.question_marks}</span>
                                  </div>
-                              ) : (
-                                 <>
+                              )}
                               <button
+                                 type="button"
                                  onClick={() => {
                                     setManualMarks({ ...manualMarks, [ans.question_id]: true });
                                     setScores({ ...scores, [ans.question_id]: ans.question_marks });
                                  }}
                                  style={{
-                                    padding: '8px 20px', borderRadius: '10px', border: 'none', fontWeight: '800', cursor: 'pointer',
-                                    background: manualMarks[ans.question_id] === true ? '#16a34a' : '#f0fdf4',
-                                    color: manualMarks[ans.question_id] === true ? 'white' : '#16a34a',
-                                    boxShadow: manualMarks[ans.question_id] === true ? '0 4px 12px rgba(22,163,74,0.3)' : 'none',
+                                    padding: '8px 18px', borderRadius: '10px', border: 'none', fontWeight: '800', cursor: 'pointer',
+                                    background: isMarkedCorrect ? '#16a34a' : '#f0fdf4',
+                                    color: isMarkedCorrect ? 'white' : '#16a34a',
+                                    boxShadow: isMarkedCorrect ? '0 4px 12px rgba(22,163,74,0.3)' : 'none',
                                     transition: 'all 0.2s'
                                  }}
                               >
-                                 ✓ Mark Correct
+                                 ✓ Mark Correct{isAiPrompt ? ` (${ans.question_marks})` : ''}
                               </button>
                               <button
+                                 type="button"
                                  onClick={() => {
                                     setManualMarks({ ...manualMarks, [ans.question_id]: false });
                                     setScores({ ...scores, [ans.question_id]: 0 });
                                  }}
                                  style={{
-                                    padding: '8px 20px', borderRadius: '10px', border: 'none', fontWeight: '800', cursor: 'pointer',
-                                    background: manualMarks[ans.question_id] === false ? '#ef4444' : '#fef2f2',
-                                    color: manualMarks[ans.question_id] === false ? 'white' : '#ef4444',
-                                    boxShadow: manualMarks[ans.question_id] === false ? '0 4px 12px rgba(239,68,68,0.3)' : 'none',
+                                    padding: '8px 18px', borderRadius: '10px', border: 'none', fontWeight: '800', cursor: 'pointer',
+                                    background: isMarkedWrong ? '#ef4444' : '#fef2f2',
+                                    color: isMarkedWrong ? 'white' : '#ef4444',
+                                    boxShadow: isMarkedWrong ? '0 4px 12px rgba(239,68,68,0.3)' : 'none',
                                     transition: 'all 0.2s'
                                  }}
                               >
-                                 ✗ Mark Wrong
+                                 ✗ Mark Wrong (0)
                               </button>
-                                 </>
-                              )}
                            </div>
                         </div>
                      )}
                   </div>
                </div>
-            ))}
+               );
+            })}
+         </div>
+
+         <div className="ans-review-card card" style={{ marginTop: '24px' }}>
+            <h4 style={{ margin: '0 0 12px 0', fontSize: '15px', color: '#1e293b' }}>Evaluator Remarks (Optional)</h4>
+            {canEdit ? (
+               <textarea
+                  value={comments}
+                  onChange={(e) => setComments(e.target.value)}
+                  placeholder="Add optional review notes or feedback..."
+                  rows={3}
+                  style={{ width: '100%', padding: '12px', borderRadius: '10px', border: '1px solid #e2e8f0', fontFamily: 'inherit', fontSize: '14px', resize: 'vertical' }}
+               />
+            ) : (
+               <p style={{ margin: 0, color: '#475569', fontSize: '14px' }}>{comments || 'No comments added.'}</p>
+            )}
          </div>
 
          <style>{`
          .evaluation-module { padding: 40px; max-width: 1000px; margin: 0 auto; }
-         .eval-header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 40px; }
-         .eval-actions { display: flex; gap: 12px; align-items: center; }
+         .eval-header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 40px; gap: 16px; flex-wrap: wrap; }
+         .eval-actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
          .locked-badge { display: flex; align-items: center; gap: 8px; background: #f1f5f9; color: var(--secondary); padding: 8px 16px; border-radius: 40px; font-weight: 600; }
+         .published-badge-eval { display: inline-flex; align-items: center; gap: 8px; background: #f0fdf4; color: #16a34a; padding: 9px 16px; border-radius: 12px; font-weight: 700; font-size: 13px; border: 1px solid #bbf7d0; }
+         .btn-publish-eval { display: inline-flex; align-items: center; gap: 8px; background: #007373; color: white; border: none; padding: 11px 20px; border-radius: 12px; font-weight: 700; font-size: 14px; cursor: pointer; transition: all 0.2s; box-shadow: 0 4px 12px rgba(0, 115, 115,0.2); }
+         .btn-publish-eval:hover:not(:disabled) { background: #005959; transform: translateY(-1px); }
+         .btn-publish-eval:disabled { opacity: 0.6; cursor: not-allowed; }
+         .btn-unpublish-eval { display: inline-flex; align-items: center; gap: 6px; background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa; padding: 10px 16px; border-radius: 12px; font-weight: 700; font-size: 13px; cursor: pointer; }
          .ans-review-card { padding: 30px; margin-bottom: 24px; border-radius: 16px; }
-         .ans-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 1px solid #f1f5f9; padding-bottom: 12px; }
+         .ans-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 1px solid #f1f5f9; padding-bottom: 12px; gap: 12px; flex-wrap: wrap; }
          .q-label { font-weight: 700; font-size: 13px; color: var(--secondary); text-transform: uppercase; }
-         .score-ctrl input { width: 80px; text-align: center; font-weight: 700; color: var(--primary); border-radius: 8px; border: 1px solid #e2e8f0; padding: 4px; }
+         .score-ctrl input { width: 80px; text-align: center; font-weight: 700; color: var(--primary); border-radius: 8px; border: 1px solid #e2e8f0; padding: 6px; font-size: 15px; }
          .q-txt { font-weight: 600; margin-bottom: 20px; color: var(--text-main); font-size: 17px; }
          .writing-preview { background: #f8fafc; padding: 20px; border-radius: 12px; line-height: 1.6; white-space: pre-wrap; border: 1px solid var(--border); font-size: 15px; }
          .audio-preview { display: flex; flex-direction: column; gap: 12px; }

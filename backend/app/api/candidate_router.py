@@ -44,6 +44,7 @@ def get_my_attempts(db: Session = Depends(get_db), current_user: User = Depends(
         # Calculate real total possible marks (excluding instructional/prompt-only items)
         total_possible = sum(q.marks for q in module_questions if q.question_type != QuestionType.QUESTION_FORM and not (q.question_type == QuestionType.AUDIO_MCQ and q.display_type == 'prompt'))
 
+        is_published = bool(a.is_published and a.status == AttemptStatus.COMPLETED)
         # Create a dict base for serialization
         attempt_data = {
             "id": a.id,
@@ -53,44 +54,45 @@ def get_my_attempts(db: Session = Depends(get_db), current_user: User = Depends(
             "status": a.status,
             "start_time": a.start_time,
             "end_time": a.end_time,
-            "total_score": a.total_score,
-            "is_passed": a.is_passed,
-            "is_published": a.is_published,
+            "total_score": a.total_score if is_published else None,
+            "is_passed": a.is_passed if is_published else False,
+            "is_published": is_published,
             "module_name": a.module.name if a.module else "Unknown",
             "total_possible": total_possible,
             "answers": []
         }
-        real_answers = db.query(UserAnswer).filter(UserAnswer.attempt_id == a.id).all()
-        answer_map = {ans.question_id: ans for ans in real_answers}
-        
-        complete_answers = []
-        for q in module_questions:
-            # Skip instructional/prompt-only items in detailed result view
-            if q.question_type == QuestionType.QUESTION_FORM or (q.question_type == QuestionType.AUDIO_MCQ and q.display_type == 'prompt'):
-                continue
+        if is_published:
+            real_answers = db.query(UserAnswer).filter(UserAnswer.attempt_id == a.id).all()
+            answer_map = {ans.question_id: ans for ans in real_answers}
             
-            ans = answer_map.get(q.id)
-            if ans:
-                complete_answers.append({
-                    "id": ans.id,
-                    "question_id": ans.question_id,
-                    "marks_obtained": ans.marks_obtained,
-                    "evaluation_status": ans.evaluation_status,
-                    "time_taken": ans.time_taken,
-                    "text_response": ans.text_response,
-                    "audio_response_path": ans.audio_response_path
-                })
-            else:
-                complete_answers.append({
-                    "id": None,
-                    "question_id": q.id,
-                    "marks_obtained": 0,
-                    "evaluation_status": "wrong",
-                    "time_taken": 0,
-                    "text_response": None,
-                    "audio_response_path": None
-                })
-        attempt_data["answers"] = complete_answers
+            complete_answers = []
+            for q in module_questions:
+                # Skip instructional/prompt-only items in detailed result view
+                if q.question_type == QuestionType.QUESTION_FORM or (q.question_type == QuestionType.AUDIO_MCQ and q.display_type == 'prompt'):
+                    continue
+                
+                ans = answer_map.get(q.id)
+                if ans:
+                    complete_answers.append({
+                        "id": ans.id,
+                        "question_id": ans.question_id,
+                        "marks_obtained": ans.marks_obtained,
+                        "evaluation_status": ans.evaluation_status,
+                        "time_taken": ans.time_taken,
+                        "text_response": ans.text_response,
+                        "audio_response_path": ans.audio_response_path
+                    })
+                else:
+                    complete_answers.append({
+                        "id": None,
+                        "question_id": q.id,
+                        "marks_obtained": 0,
+                        "evaluation_status": "wrong",
+                        "time_taken": 0,
+                        "text_response": None,
+                        "audio_response_path": None
+                    })
+            attempt_data["answers"] = complete_answers
         
         final_attempts.append(attempt_data)
         
@@ -426,8 +428,8 @@ def complete_test(attempt_id: int, db: Session = Depends(get_db), current_user: 
         attempt.total_score = total_obtained
         score_percent = (total_obtained / total_possible * 100) if total_possible > 0 else 0
         attempt.is_passed = score_percent >= attempt.module.pass_marks
-        if not needs_manual:
-            attempt.is_locked = True
+        # Leave unlocked & unpublished so admin can review, override marks, and publish
+        attempt.is_locked = False
 
     except Exception as e:
         # Catch-all: log the error but still complete the attempt
@@ -450,10 +452,12 @@ def complete_test(attempt_id: int, db: Session = Depends(get_db), current_user: 
         attempt.end_time = attempt.end_time or datetime.datetime.now()
         db.commit()
 
+    is_published = bool(attempt.is_published)
     return {
         "message": "Test completed successfully",
-        "total_score": float(attempt.total_score or 0),
-        "is_passed": bool(attempt.is_passed),
+        "is_published": is_published,
+        "total_score": float(attempt.total_score or 0) if is_published else None,
+        "is_passed": bool(attempt.is_passed) if is_published else False,
         "total_possible": float(attempt.module.total_marks or 0)
     }
 
@@ -465,13 +469,31 @@ def get_my_attempt_detail(attempt_id: int, db: Session = Depends(get_db), curren
     if not attempt:
         raise HTTPException(status_code=404, detail="Attempt not found")
     
-    # Always allow access to completed attempts
-    from sqlalchemy.orm import selectinload, joinedload
+    from sqlalchemy.orm import selectinload
     question_set = attempt.question_set or 'set1'
     questions = db.query(Question).options(selectinload(Question.options)).filter(
         Question.module_id == attempt.module_id,
         func.coalesce(Question.question_set, 'set1') == question_set
     ).order_by(Question.order_index, Question.id).all()
+    total_possible = sum(
+        q.marks for q in questions
+        if q.question_type != QuestionType.QUESTION_FORM and not (q.question_type == QuestionType.AUDIO_MCQ and q.display_type == 'prompt')
+    )
+    is_published = bool(attempt.is_published and attempt.status == AttemptStatus.COMPLETED)
+
+    if not is_published:
+        return {
+            "id": attempt.id,
+            "module_name": attempt.module.name,
+            "status": attempt.status,
+            "total_score": None,
+            "total_possible": total_possible,
+            "is_passed": False,
+            "is_published": False,
+            "proficiency_mapping": None,
+            "answers": []
+        }
+
     user_answers = db.query(UserAnswer).filter(UserAnswer.attempt_id == attempt_id).all()
     answer_map = {a.question_id: a for a in user_answers}
     
@@ -496,7 +518,7 @@ def get_my_attempt_detail(attempt_id: int, db: Session = Depends(get_db), curren
         "module_name": attempt.module.name,
         "status": attempt.status,
         "total_score": attempt.total_score,
-        "total_possible": sum(q.marks for q in questions if q.question_type != QuestionType.QUESTION_FORM and not (q.question_type == QuestionType.AUDIO_MCQ and q.display_type == 'prompt')),
+        "total_possible": total_possible,
         "is_passed": attempt.is_passed,
         "is_published": True,
         "proficiency_mapping": attempt.module.proficiency_mapping,

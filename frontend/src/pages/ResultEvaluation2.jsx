@@ -1,10 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import api from '../api/api';
 import {
     Trophy, Medal, Target, TrendingUp,
     CheckCircle2, XCircle, Search,
     Loader2, User, Mail, BarChart3,
-    Calendar, Users, Award, Filter, Printer
+    Calendar, Users, Award, Filter, Printer, X
 } from 'lucide-react';
 import { useToast } from '../context/ToastContext';
 
@@ -33,14 +33,19 @@ const ResultEvaluation2 = () => {
     const [allModuleNames, setAllModuleNames] = useState(['Grammar & Vocabulary', 'Listening', 'Numeracy', 'Reading', 'Speaking', 'Writing']);
     const [allBatches, setAllBatches] = useState([]);
 
+    const searchInputRef = useRef(null);
+    const fetchAbortRef = useRef(null);
+    const fetchIdRef = useRef(0);
+
     // Search input debouncer (300ms)
     useEffect(() => {
+        if (search === debouncedSearch) return;
         const handler = setTimeout(() => {
             setDebouncedSearch(search);
             setPage(1);
         }, 300);
         return () => clearTimeout(handler);
-    }, [search]);
+    }, [search, debouncedSearch]);
 
     // Reset page to 1 when filters change
     useEffect(() => {
@@ -49,6 +54,9 @@ const ResultEvaluation2 = () => {
 
     useEffect(() => {
         fetchLeaderboardData();
+        return () => {
+            if (fetchAbortRef.current) fetchAbortRef.current.abort();
+        };
     }, [page, pageSize, debouncedSearch, moduleFilter, batchFilter, statusFilter]);
     
 
@@ -56,29 +64,35 @@ const ResultEvaluation2 = () => {
         const adminMain = document.querySelector('.admin-main');
         if (selectedUser) {
             if (adminMain) {
-                adminMain.style.overflow = 'hidden';
-                adminMain.scrollTop = 0;
+                adminMain.style.overflow = '';
             }
+            window.scrollTo({ top: 0 });
             document.documentElement.style.overflow = 'hidden';
             document.body.style.overflow = 'hidden';
         } else {
             if (adminMain) {
-                adminMain.style.overflow = 'auto';
+                adminMain.style.overflow = '';
             }
-            document.documentElement.style.overflow = 'unset';
-            document.body.style.overflow = 'unset';
+            document.documentElement.style.overflow = '';
+            document.body.style.overflow = '';
         }
         return () => {
-            if (adminMain) adminMain.style.overflow = 'auto';
-            document.documentElement.style.overflow = 'unset';
-            document.body.style.overflow = 'unset';
+            if (adminMain) adminMain.style.overflow = '';
+            document.documentElement.style.overflow = '';
+            document.body.style.overflow = '';
         };
     }, [selectedUser]);
 
     const fetchLeaderboardData = async () => {
+        if (fetchAbortRef.current) fetchAbortRef.current.abort();
+        const controller = new AbortController();
+        fetchAbortRef.current = controller;
+        const requestId = ++fetchIdRef.current;
+
         setLoading(true);
         try {
             const res = await api.get('/admin/leaderboard-data', {
+                signal: controller.signal,
                 params: {
                     page,
                     page_size: pageSize,
@@ -88,6 +102,7 @@ const ResultEvaluation2 = () => {
                     status_filter: statusFilter
                 }
             });
+            if (requestId !== fetchIdRef.current) return;
             if (res.data && typeof res.data === 'object' && 'items' in res.data) {
                 const enhanced = res.data.items.map(user => {
                     const stats = calculateUserStats(user.modules);
@@ -115,10 +130,13 @@ const ResultEvaluation2 = () => {
                 setTotalPages(1);
             }
         } catch (err) {
+            if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError') return;
             showToast('Failed to load leaderboard data', 'error');
             console.error(err);
         } finally {
-            setLoading(false);
+            if (requestId === fetchIdRef.current) {
+                setLoading(false);
+            }
         }
     };
 
@@ -265,13 +283,6 @@ const ResultEvaluation2 = () => {
 
     return (
         <div className="admin-container fade-in">
-            {loading ? (
-                <div className="loading-state-centered">
-                    <Loader2 className="animate-spin" size={40} color="#007373" />
-                    <p>Processing leaderboard standings...</p>
-                </div>
-            ) : (
-                <>
                     {/* Header Section */}
                     <div className="leaderboard-page-header">
                         <div className="title-group">
@@ -279,13 +290,31 @@ const ResultEvaluation2 = () => {
                             <p>Leaderboard Performance Analytics</p>
                         </div>
                         <div className="header-actions">
-                            <div className="search-box">
-                                <Search size={18} />
+                            <div className="search-box" onClick={() => searchInputRef.current?.focus()}>
+                                <Search size={18} style={{ color: '#64748b', flexShrink: 0 }} />
                                 <input
+                                    ref={searchInputRef}
                                     placeholder="Search candidate results..."
                                     value={search}
                                     onChange={e => setSearch(e.target.value)}
                                 />
+                                {loading && <Loader2 size={16} className="animate-spin" style={{ color: '#007373', flexShrink: 0 }} />}
+                                {search && !loading && (
+                                    <button
+                                        type="button"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            setSearch('');
+                                            setDebouncedSearch('');
+                                            setPage(1);
+                                            searchInputRef.current?.focus();
+                                        }}
+                                        style={{ background: 'none', border: 'none', color: '#94a3b8', padding: '2px', display: 'flex', alignItems: 'center', cursor: 'pointer' }}
+                                        title="Clear search"
+                                    >
+                                        <X size={15} />
+                                    </button>
+                                )}
                             </div>
                         </div>
                     </div>
@@ -402,12 +431,17 @@ const ResultEvaluation2 = () => {
                             </div>
                         </div>
                         <div className="table-scroll">
-                            {(!loading && displayData.length === 0) ? (
+                            {(loading && displayData.length === 0) ? (
+                                <div style={{ padding: 60, textAlign: 'center', color: '#64748b', fontWeight: 600, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
+                                    <Loader2 className="animate-spin" size={32} color="#007373" />
+                                    <span>Processing leaderboard standings...</span>
+                                </div>
+                            ) : (!loading && displayData.length === 0) ? (
                                 <div style={{ padding: 40, textAlign: 'center', color: '#64748b', fontWeight: 700 }}>
                                     No candidates found for the selected filters (try a different set or batch).
                                 </div>
                             ) : (
-                                <table className="eval2-table">
+                                <table className="eval2-table" style={{ opacity: loading ? 0.55 : 1, transition: 'opacity 0.15s ease' }}>
                                 <thead>
                                     <tr>
                                         <th style={{ width: '80px', textAlign: 'center' }}>Rank</th>
@@ -592,7 +626,6 @@ const ResultEvaluation2 = () => {
                            </div>
                         </div>
                     </div>
-                </>)}
 
             {/* ── Detailed Tracking Modal ── */}
             {selectedUser && (
@@ -747,8 +780,9 @@ const ResultEvaluation2 = () => {
                 .close-btn { width: 36px; height: 36px; border-radius: 10px; border: none; background: #f1f5f9; color: #64748b; font-size: 20px; cursor: pointer; transition: all 0.2s; display: flex; align-items: center; justify-content: center; }
                 .close-btn:hover { background: #fee2e2; color: #ef4444; }
 
-                .search-box { position: relative; display: flex; align-items: center; background: white; border: 1px solid var(--border); border-radius: 12px; padding: 0 12px; height: 46px; width: 300px; }
-                .search-box input { border: none; padding: 10px; width: 100%; outline: none; font-size: 14px; }
+                .search-box { position: relative; display: flex; align-items: center; gap: 6px; background: white; border: 1px solid var(--border); border-radius: 12px; padding: 0 12px; height: 46px; width: 300px; cursor: text; transition: all 0.2s; }
+                .search-box:focus-within { border-color: #007373; box-shadow: 0 0 0 4px rgba(0, 115, 115, 0.1); }
+                .search-box input { border: none !important; padding: 10px 4px; width: 100%; outline: none !important; box-shadow: none !important; background: transparent; font-size: 14px; }
                 .text-primary { color: var(--primary); }
 
                 .module-filter-group { display: flex; align-items: center; }

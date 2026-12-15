@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
     Upload, FileText, Trash2, Plus,
     Search, Loader2, File, CheckCircle2, AlertCircle,
-    Download, ExternalLink, BookOpen, Clock, FileType, Edit2
+    Download, ExternalLink, BookOpen, Clock, FileType, Edit2, X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import api, { BASE_URL } from '../api/api';
@@ -27,30 +27,44 @@ const SyllabusManagement = () => {
     const [title, setTitle] = useState('');
     const [file, setFile] = useState(null);
     const [editId, setEditId] = useState(null);
+    const searchInputRef = useRef(null);
+    const fetchAbortRef = useRef(null);
+    const fetchIdRef = useRef(0);
 
     // Search input debouncer (300ms)
     useEffect(() => {
+        if (search === debouncedSearch) return;
         const handler = setTimeout(() => {
             setDebouncedSearch(search);
             setPage(1);
         }, 300);
         return () => clearTimeout(handler);
-    }, [search]);
+    }, [search, debouncedSearch]);
 
     useEffect(() => {
         fetchSyllabus();
+        return () => {
+            if (fetchAbortRef.current) fetchAbortRef.current.abort();
+        };
     }, [page, pageSize, debouncedSearch]);
 
     const fetchSyllabus = async () => {
+        if (fetchAbortRef.current) fetchAbortRef.current.abort();
+        const controller = new AbortController();
+        fetchAbortRef.current = controller;
+        const requestId = ++fetchIdRef.current;
+
         setLoading(true);
         try {
             const res = await api.get('/admin/syllabus', {
+                signal: controller.signal,
                 params: {
                     page,
                     page_size: pageSize,
                     search: debouncedSearch
                 }
             });
+            if (requestId !== fetchIdRef.current) return;
             
             if (res.data && typeof res.data === 'object' && 'items' in res.data) {
                 setSyllabusList(res.data.items);
@@ -62,9 +76,12 @@ const SyllabusManagement = () => {
                 setTotalPages(1);
             }
         } catch (err) {
+            if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError') return;
             showToast('Failed to load syllabus list', 'error');
         } finally {
-            setLoading(false);
+            if (requestId === fetchIdRef.current) {
+                setLoading(false);
+            }
         }
     };
 
@@ -179,13 +196,31 @@ const SyllabusManagement = () => {
 
             <div className="content-card">
                 <div className="card-header">
-                    <div className="search-wrapper">
-                        <Search size={18} />
+                    <div className="search-wrapper" onClick={() => searchInputRef.current?.focus()}>
+                        <Search size={18} style={{ flexShrink: 0 }} />
                         <input
+                            ref={searchInputRef}
                             placeholder="Filter by title..."
                             value={search}
                             onChange={(e) => setSearch(e.target.value)}
                         />
+                        {loading && <Loader2 size={16} className="animate-spin" style={{ color: '#007373', flexShrink: 0 }} />}
+                        {search && !loading && (
+                            <button
+                                type="button"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSearch('');
+                                    setDebouncedSearch('');
+                                    setPage(1);
+                                    searchInputRef.current?.focus();
+                                }}
+                                style={{ background: 'none', border: 'none', color: '#94a3b8', padding: '2px', display: 'flex', alignItems: 'center', cursor: 'pointer' }}
+                                title="Clear search"
+                            >
+                                <X size={15} />
+                            </button>
+                        )}
                     </div>
                 </div>
 
@@ -199,16 +234,9 @@ const SyllabusManagement = () => {
                                 <th className="text-right">Actions</th>
                             </tr>
                         </thead>
-                        <tbody>
-                            <AnimatePresence mode="popLayout">
-                                {displayList.length > 0 ? displayList.map((item, idx) => (
-                                    <motion.tr
-                                        key={item.id}
-                                        initial={{ opacity: 0, y: 10 }}
-                                        animate={{ opacity: 1, y: 0 }}
-                                        exit={{ opacity: 0, scale: 0.95 }}
-                                        transition={{ delay: idx * 0.05 }}
-                                    >
+                        <tbody style={{ opacity: loading && displayList.length > 0 ? 0.55 : 1, transition: 'opacity 0.15s ease' }}>
+                                {displayList.length > 0 ? displayList.map((item) => (
+                                    <tr key={item.id}>
                                         <td>
                                             <div className="doc-info">
                                                 {getFileIcon(item.file_type)}
@@ -259,7 +287,7 @@ const SyllabusManagement = () => {
                                                 </motion.button>
                                             </div>
                                         </td>
-                                    </motion.tr>
+                                    </tr>
                                 )) : (
                                     <tr>
                                         <td colSpan="4" className="empty-state">
@@ -272,7 +300,6 @@ const SyllabusManagement = () => {
                                         </td>
                                     </tr>
                                 )}
-                            </AnimatePresence>
                         </tbody>
                     </table>
                 </div>
@@ -425,7 +452,7 @@ const SyllabusManagement = () => {
 
                 .content-card { background: white; border-radius: 24px; border: 1px solid #f1f5f9; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.05); overflow: hidden; }
                 .card-header { padding: 24px 32px; border-bottom: 1px solid #f1f5f9; }
-                .search-wrapper { display: flex; align-items: center; gap: 12px; background: #f8fafc; border-radius: 12px; padding: 0 16px; width: 100%; max-width: 400px; border: 1px solid transparent; transition: all 0.2s; }
+                .search-wrapper { display: flex; align-items: center; gap: 12px; background: #f8fafc; border-radius: 12px; padding: 0 16px; width: 100%; max-width: 400px; border: 1px solid #e2e8f0; cursor: text; transition: all 0.2s; }
                 .search-wrapper:focus-within { background: white; border-color: #007373; box-shadow: 0 0 0 4px rgba(0, 115, 115, 0.08); }
                 .search-wrapper input { border: none; background: transparent; padding: 12px 0; outline: none !important; box-shadow: none !important; font-size: 14px; width: 100%; }
                 .search-wrapper input:focus { outline: none !important; box-shadow: none !important; border-color: transparent !important; }

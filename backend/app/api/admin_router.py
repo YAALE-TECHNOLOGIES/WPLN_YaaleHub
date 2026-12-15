@@ -13,7 +13,7 @@ import datetime
 from ..database import get_db
 from ..models.models import User, Role, Module, Question, QuestionOption, TestAttempt, UserAnswer, RoleNames, AttemptStatus, QuestionType, EvaluationLog, Syllabus, SpeakingAnswer, SpeakingResult, DisplayType
 from .auth_router import get_current_user
-from ..schemas import User as UserSchema, UserCreate, UserUpdate, Module as ModuleSchema, Question as QuestionSchema, QuestionCreate, BulkQuestionsCreate, TestAttempt as AttemptSchema, TestAttemptUpdate, Syllabus as SyllabusSchema, PaginatedUsers
+from ..schemas import User as UserSchema, UserCreate, UserUpdate, Module as ModuleSchema, Question as QuestionSchema, QuestionCreate, BulkQuestionsCreate, TestAttempt as AttemptSchema, TestAttemptUpdate, Syllabus as SyllabusSchema, PaginatedUsers, EvaluationSubmit
 from ..core.auth import get_password_hash
 from ..services.email_service import send_notification
 
@@ -29,6 +29,14 @@ def get_evaluator_user(current_user: User = Depends(get_current_user)):
     if current_user.role.name not in [RoleNames.ADMIN, RoleNames.EVALUATOR]:
         raise HTTPException(status_code=403, detail="Forbidden: Evaluator access required")
     return current_user
+
+def _is_scorable_question(q: Question) -> bool:
+    if q.question_type == QuestionType.QUESTION_FORM:
+        return False
+    display_val = q.display_type.value if hasattr(q.display_type, "value") else q.display_type
+    if q.question_type == QuestionType.AUDIO_MCQ and display_val == "prompt":
+        return False
+    return True
 
 @router.get("/users", response_model=Union[List[UserSchema], PaginatedUsers])
 def list_users(
@@ -501,18 +509,33 @@ def list_candidate_evaluations(
     
     # Get total modules in the system for accurately showing progress (e.g., X / 6 Modules)
     total_system_modules = db.query(Module).count()
+    user_ids = [u.id for u in users]
+    attempts_by_user = {uid: [] for uid in user_ids}
+    if user_ids:
+        all_attempts = db.query(TestAttempt).filter(
+            TestAttempt.user_id.in_(user_ids),
+            TestAttempt.status != AttemptStatus.IN_PROGRESS
+        ).all()
+        for a in all_attempts:
+            attempts_by_user[a.user_id].append(a)
     
     results = []
     for user in users:
-        attempts = db.query(TestAttempt).filter(TestAttempt.user_id == user.id).filter(TestAttempt.status != AttemptStatus.IN_PROGRESS).all()
-        # Count unique modules that have a completed attempt
-        completed_module_ids = {a.module_id for a in attempts if a.status == AttemptStatus.COMPLETED}
-        completed_count = len(completed_module_ids)
+        attempts = attempts_by_user.get(user.id, [])
+        # Count unique modules that have a completed attempt (keep latest completed per module)
+        latest_completed_by_mod = {}
+        for a in sorted(attempts, key=lambda x: x.id):
+            if a.status == AttemptStatus.COMPLETED:
+                latest_completed_by_mod[a.module_id] = a
+        completed_count = len(latest_completed_by_mod)
         
         # Use total_system_modules as the denominator
         total_count = total_system_modules if total_system_modules > 0 else len(attempts)
-        is_all_published = all(a.is_published for a in attempts)
-        has_completed_unpub = any(a.status == AttemptStatus.COMPLETED and not a.is_published for a in attempts)
+        completed_list = list(latest_completed_by_mod.values())
+        published_modules = sum(1 for a in completed_list if a.is_published)
+        pending_publish_count = sum(1 for a in completed_list if not a.is_published)
+        is_all_published = len(completed_list) > 0 and pending_publish_count == 0
+        has_completed_unpub = pending_publish_count > 0
         
         # Determine overall display status
         if has_completed_unpub:
@@ -554,6 +577,8 @@ def list_candidate_evaluations(
             "assigned_set": user.assigned_set or 'set1',
             "completed_modules": completed_count,
             "total_modules": total_count,
+            "published_modules": published_modules,
+            "pending_publish_count": pending_publish_count,
             "status": overall_status,
             "is_published": is_all_published,
             "last_activity": last_activity
@@ -598,20 +623,27 @@ def get_candidate_results(user_id: int, db: Session = Depends(get_db), current_u
 
     results = []
     for a in module_map.values():
+        q_set = a.question_set or 'set1'
+        mod_questions = db.query(Question).filter(
+            Question.module_id == a.module_id,
+            func.coalesce(Question.question_set, 'set1') == q_set
+        ).all()
+        total_possible = sum(q.marks for q in mod_questions if _is_scorable_question(q))
+        effectively_locked = bool(a.is_locked and (a.is_published or a.evaluator_id is not None))
         results.append({
             "id": a.id,
             "module_id": a.module_id,
             "module_name": a.module.name,
             "status": a.status,
             "score": a.total_score,
+            "total_possible": total_possible,
             "is_passed": a.is_passed,
-            "is_locked": a.is_locked,
-            "is_published": a.is_published,
+            "is_locked": effectively_locked,
+            "is_published": bool(a.is_published),
             "end_time": a.end_time
         })
         
     return {
-
         "user": {"id": user.id, "fullname": user.fullname, "email": user.email},
         "results": results
     }
@@ -622,15 +654,76 @@ def publish_results(user_id: int, db: Session = Depends(get_db), current_user: U
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
         
-    # Update all completed or locked attempts to is_published = True
-    # Or should it be all attempts? The user said "publish result" for a person.
-    # Usually we only publish what's finished.
-    attempts = db.query(TestAttempt).filter(TestAttempt.user_id == user_id).all()
+    attempts = db.query(TestAttempt).filter(
+        TestAttempt.user_id == user_id,
+        TestAttempt.status == AttemptStatus.COMPLETED
+    ).all()
+    if not attempts:
+        raise HTTPException(status_code=400, detail="No completed assessments to publish")
     for a in attempts:
         a.is_published = True
+        a.is_locked = True
     
     db.commit()
     return {"message": f"Successfully published {len(attempts)} results for {user.fullname}"}
+
+@router.post("/unpublish-results/{user_id}")
+def unpublish_results(user_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_evaluator_user)):
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+        
+    attempts = db.query(TestAttempt).filter(
+        TestAttempt.user_id == user_id,
+        TestAttempt.status == AttemptStatus.COMPLETED
+    ).all()
+    for a in attempts:
+        a.is_published = False
+        a.is_locked = False
+    
+    db.commit()
+    return {"message": f"Unpublished {len(attempts)} results for {user.fullname}"}
+
+@router.post("/publish-attempt/{attempt_id}")
+def publish_attempt(attempt_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_evaluator_user)):
+    attempt = db.query(TestAttempt).filter(TestAttempt.id == attempt_id).first()
+    if not attempt:
+        raise HTTPException(status_code=404, detail="Attempt not found")
+    if attempt.status != AttemptStatus.COMPLETED:
+        raise HTTPException(status_code=400, detail="Only completed attempts can be published")
+    attempt.is_published = True
+    attempt.is_locked = True
+    db.commit()
+    return {
+        "message": "Result published successfully",
+        "is_published": True,
+        "is_locked": True
+    }
+
+@router.post("/unpublish-attempt/{attempt_id}")
+def unpublish_attempt(attempt_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_evaluator_user)):
+    attempt = db.query(TestAttempt).filter(TestAttempt.id == attempt_id).first()
+    if not attempt:
+        raise HTTPException(status_code=404, detail="Attempt not found")
+    attempt.is_published = False
+    attempt.is_locked = False
+    db.commit()
+    return {
+        "message": "Result unpublished and unlocked for review",
+        "is_published": False,
+        "is_locked": False
+    }
+
+@router.post("/unlock-attempt/{attempt_id}")
+def unlock_attempt(attempt_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_evaluator_user)):
+    attempt = db.query(TestAttempt).filter(TestAttempt.id == attempt_id).first()
+    if not attempt:
+        raise HTTPException(status_code=404, detail="Attempt not found")
+    if attempt.is_published:
+        raise HTTPException(status_code=400, detail="Unpublish the result before unlocking for edits")
+    attempt.is_locked = False
+    db.commit()
+    return {"message": "Attempt unlocked for editing", "is_locked": False}
 
 @router.get("/attempt/{attempt_id}")
 def get_attempt_detail(attempt_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_evaluator_user)):
@@ -651,13 +744,19 @@ def get_attempt_detail(attempt_id: int, db: Session = Depends(get_db), current_u
     ).filter(UserAnswer.attempt_id == attempt_id).all()
     
     answer_map = {a.question_id: a for a in user_answers}
+    speaking_answers = db.query(SpeakingAnswer).filter(SpeakingAnswer.test_id == attempt_id).all()
+    speaking_transcript_map = {sa.question_id: sa.transcribed_text for sa in speaking_answers}
+    
+    # Clear stale auto-lock on unpublished attempts that were never manually locked by an evaluator
+    effectively_locked = bool(attempt.is_locked and (attempt.is_published or attempt.evaluator_id is not None))
     
     response_answers = []
-    print(f"DEBUG: Processing {len(questions)} questions for attempt {attempt_id}")
+    total_possible = 0
     for q in questions:
-        if q.question_type == 'QUESTION_FORM':
+        if not _is_scorable_question(q):
             continue
             
+        total_possible += q.marks or 0
         a = answer_map.get(q.id)
         
         # Robust retrieval of selected option text
@@ -670,7 +769,6 @@ def get_attempt_detail(attempt_id: int, db: Session = Depends(get_db), current_u
                 opt = db.query(QuestionOption).filter(QuestionOption.id == a.selected_option_id).first()
                 if opt:
                     sel_opt_text = opt.option_text
-                    print(f"DEBUG: Fallback found text '{sel_opt_text}' for q_id {q.id}")
         
         response_answers.append({
             "question_id": q.id,
@@ -683,7 +781,8 @@ def get_attempt_detail(attempt_id: int, db: Session = Depends(get_db), current_u
             "correct_option_text": next((o.option_text for o in q.options if o.is_correct), None),
             "text_response": a.text_response if a else None,
             "audio_response": a.audio_response_path if a else None,
-            "marks_obtained": a.marks_obtained if a else 0,
+            "transcribed_text": speaking_transcript_map.get(q.id),
+            "marks_obtained": float(a.marks_obtained) if a and a.marks_obtained is not None else 0,
             "evaluation_status": a.evaluation_status if a else None
         })
     
@@ -695,9 +794,13 @@ def get_attempt_detail(attempt_id: int, db: Session = Depends(get_db), current_u
         "status": attempt.status,
         "start_time": attempt.start_time,
         "end_time": attempt.end_time,
-        "total_score": attempt.total_score,
+        "total_score": float(attempt.total_score) if attempt.total_score is not None else 0,
+        "total_possible": total_possible,
+        "pass_marks": attempt.module.pass_marks,
         "is_passed": attempt.is_passed,
-        "is_locked": attempt.is_locked,
+        "is_locked": effectively_locked,
+        "is_published": bool(attempt.is_published),
+        "evaluator_comments": attempt.evaluator_comments or "",
         "proficiency_mapping": attempt.module.proficiency_mapping,
         "answers": response_answers
     }
@@ -705,10 +808,7 @@ def get_attempt_detail(attempt_id: int, db: Session = Depends(get_db), current_u
 @router.post("/evaluate/{attempt_id}")
 def evaluate_attempt(
     attempt_id: int,
-    scores: dict, # question_id: score
-    manual_marks: dict = {}, # question_id: "correct"/"wrong"
-    comments: Optional[str] = None,
-    is_locked: bool = False,
+    payload: EvaluationSubmit,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_evaluator_user)
 ):
@@ -716,64 +816,112 @@ def evaluate_attempt(
     if not attempt:
          raise HTTPException(status_code=404, detail="Attempt not found")
     
-    if attempt.is_locked:
-        raise HTTPException(status_code=400, detail="Result is locked and cannot be modified")
+    if attempt.is_published:
+        raise HTTPException(status_code=400, detail="Result is already published. Unpublish it first to modify scores.")
+    if attempt.is_locked and attempt.evaluator_id is not None:
+        raise HTTPException(status_code=400, detail="Result is locked. Unlock it first to modify scores.")
         
     old_total = attempt.total_score
-    total_score = 0
-    from datetime import datetime
-    
-    # We'll use scores sent to determine total_score
-    # AND we'll save manual_marks (evaluation_status)
-    for q_id_str, score in scores.items():
-        try:
-            q_id = int(q_id_str)
-        except (ValueError, TypeError):
-            continue
-            
-        answer = db.query(UserAnswer).filter(
-            UserAnswer.attempt_id == attempt_id,
-            UserAnswer.question_id == q_id
-        ).first()
-        if answer:
-            answer.marks_obtained = score
-            # Save evaluation status if provided
-            status = manual_marks.get(q_id_str)
-            if status:
-                answer.evaluation_status = status
-                answer.evaluated_by = current_user.id
-                answer.evaluated_at = datetime.now()
-            
-            total_score += score
-            
-    attempt.total_score = total_score
-    attempt.evaluator_id = current_user.id
-    attempt.evaluator_comments = comments
-    attempt.is_locked = is_locked
-    
-    # Audit log
-    db.add(EvaluationLog(
-        attempt_id=attempt_id,
-        evaluator_id=current_user.id,
-        action="Complete Evaluation" if is_locked else "Update Scores",
-        old_score=old_total,
-        new_score=total_score
-    ))
-    
-    # Check if passed
     question_set = attempt.question_set or 'set1'
     module_questions = db.query(Question).filter(
         Question.module_id == attempt.module_id,
         func.coalesce(Question.question_set, 'set1') == question_set
     ).all()
-    total_possible = sum(q.marks for q in module_questions)
+    scorable_questions = {q.id: q for q in module_questions if _is_scorable_question(q)}
     
-    # Pass rule: If total score >= module's pass_marks percentage (interpreted here as absolute marks needed for now)
-    # Wait, pass_marks is usually an absolute number or percentage. Let's assume it's absolute marks.
-    attempt.is_passed = total_score >= attempt.module.pass_marks
+    existing_answers = db.query(UserAnswer).filter(UserAnswer.attempt_id == attempt_id).all()
+    answer_map = {a.question_id: a for a in existing_answers}
+    now_dt = datetime.datetime.now()
+    
+    for q_id_str, raw_score in (payload.scores or {}).items():
+        try:
+            q_id = int(q_id_str)
+        except (ValueError, TypeError):
+            continue
+        q = scorable_questions.get(q_id)
+        if not q:
+            continue
+            
+        try:
+            score_val = float(raw_score) if raw_score != "" and raw_score is not None else 0.0
+        except (ValueError, TypeError):
+            score_val = 0.0
+        max_q_marks = float(q.marks or 0)
+        score_val = round(max(0.0, min(score_val, max_q_marks)), 2)
+        
+        answer = answer_map.get(q_id)
+        if not answer:
+            answer = UserAnswer(attempt_id=attempt_id, question_id=q_id)
+            db.add(answer)
+            answer_map[q_id] = answer
+            
+        answer.marks_obtained = score_val
+        status_override = (payload.manual_marks or {}).get(str(q_id)) or (payload.manual_marks or {}).get(q_id_str)
+        if status_override in ("correct", "wrong"):
+            answer.evaluation_status = status_override
+        elif q.question_type in [QuestionType.WRITING_PROMPT, QuestionType.SPEAKING_PROMPT]:
+            answer.evaluation_status = "correct" if (max_q_marks > 0 and score_val >= (max_q_marks * 0.5)) or (max_q_marks == 0 and score_val > 0) else "wrong"
+        else:
+            answer.evaluation_status = "correct" if (max_q_marks > 0 and score_val >= max_q_marks) else "wrong"
+        answer.evaluated_by = current_user.id
+        answer.evaluated_at = now_dt
+        
+        if q.question_type == QuestionType.SPEAKING_PROMPT:
+            sr_rows = db.query(SpeakingResult).filter(
+                SpeakingResult.test_id == attempt_id,
+                SpeakingResult.question_id == q_id
+            ).all()
+            for sr in sr_rows:
+                sr.obtained_marks = score_val
+                
+    total_score = round(sum(
+        float(ans.marks_obtained or 0)
+        for q_id, ans in answer_map.items()
+        if q_id in scorable_questions
+    ), 2)
+    
+    # Keep SpeakingResult.total_score aligned if speaking rows exist
+    all_sr = db.query(SpeakingResult).filter(SpeakingResult.test_id == attempt_id).all()
+    if all_sr:
+        speaking_total = round(sum(
+            float(ans.marks_obtained or 0)
+            for q_id, ans in answer_map.items()
+            if q_id in scorable_questions and scorable_questions[q_id].question_type == QuestionType.SPEAKING_PROMPT
+        ), 2)
+        for sr in all_sr:
+            sr.total_score = speaking_total
+            
+    attempt.total_score = total_score
+    attempt.evaluator_id = current_user.id
+    if payload.comments is not None:
+        attempt.evaluator_comments = payload.comments
+    if payload.publish:
+        attempt.is_published = True
+        attempt.is_locked = True
+    else:
+        attempt.is_locked = bool(payload.is_locked)
+        
+    action_label = "Save & Publish" if payload.publish else ("Complete Evaluation" if payload.is_locked else "Update Scores")
+    db.add(EvaluationLog(
+        attempt_id=attempt_id,
+        evaluator_id=current_user.id,
+        action=action_label,
+        old_score=old_total,
+        new_score=total_score
+    ))
+    
+    total_possible = sum(float(q.marks or 0) for q in scorable_questions.values())
+    score_percent = (total_score / total_possible * 100) if total_possible > 0 else 0
+    attempt.is_passed = score_percent >= float(attempt.module.pass_marks or 0)
     
     db.commit()
-    return {"message": "Evaluation successful", "score": total_score, "passed": attempt.is_passed}
+    return {
+        "message": "Evaluation saved & published" if payload.publish else "Evaluation saved successfully",
+        "score": total_score,
+        "passed": attempt.is_passed,
+        "is_published": bool(attempt.is_published),
+        "is_locked": bool(attempt.is_locked)
+    }
 
 @router.get("/questions/excel-template")
 def download_excel_template_route(current_user: User = Depends(get_admin_user)):
@@ -1356,7 +1504,7 @@ def get_leaderboard_data(
             
     users = query.all()
     
-    # Get all modules for metadata
+    # Preload modules, scorable questions by (module_id, set), and user attempts in batch
     modules = db.query(Module).all()
     module_map = {m.id: {
         "name": m.name, 
@@ -1364,15 +1512,29 @@ def get_leaderboard_data(
         "pass_marks": m.pass_marks,
         "proficiency_mapping": m.proficiency_mapping
     } for m in modules}
-    
-    leaderboard = []
-    for user in users:
+
+    scorable_questions_by_key = {}
+    all_questions = db.query(Question).order_by(Question.order_index, Question.id).all()
+    for q in all_questions:
+        if not _is_scorable_question(q):
+            continue
+        key = (q.module_id, q.question_set or 'set1')
+        scorable_questions_by_key.setdefault(key, []).append(q)
+
+    filtered_user_ids = [u.id for u in users]
+    attempts_by_user = {uid: [] for uid in filtered_user_ids}
+    if filtered_user_ids:
         user_attempts_q = db.query(TestAttempt).options(
-            joinedload(TestAttempt.answers).joinedload(UserAnswer.question)
-        ).filter(TestAttempt.user_id == user.id)
+            selectinload(TestAttempt.answers)
+        ).filter(TestAttempt.user_id.in_(filtered_user_ids))
         if set and set != "All Sets":
             user_attempts_q = user_attempts_q.filter((TestAttempt.question_set == set) | (TestAttempt.question_set == None))
-        user_attempts = user_attempts_q.all()
+        for att in user_attempts_q.all():
+            attempts_by_user[att.user_id].append(att)
+
+    leaderboard = []
+    for user in users:
+        user_attempts = attempts_by_user.get(user.id, [])
         
         module_results_map = {}
         for attempt in user_attempts:
@@ -1384,20 +1546,12 @@ def get_leaderboard_data(
                 if attempt.id < module_results_map[attempt.module_id]["attempt_id"]:
                     continue
                 
-            # Get questions for this module filtered by the attempt's assigned question set
             question_set = attempt.question_set or 'set1'
-            module_questions = db.query(Question).filter(
-                Question.module_id == attempt.module_id,
-                func.coalesce(Question.question_set, 'set1') == question_set
-            ).order_by(Question.order_index, Question.id).all()
-            
+            scorable_mod_questions = scorable_questions_by_key.get((attempt.module_id, question_set), [])
             answer_map = {a.question_id: a for a in attempt.answers}
             
             detailed_answers = []
-            for q in module_questions:
-                if q.question_type == 'QUESTION_FORM':
-                    continue
-                    
+            for q in scorable_mod_questions:
                 ans = answer_map.get(q.id)
                 detailed_answers.append({
                     "question_id": q.id,
@@ -1409,7 +1563,7 @@ def get_leaderboard_data(
                 })
                 
             # Calculate real total marks for this module
-            actual_total_marks = sum(q.marks for q in module_questions)
+            actual_total_marks = sum(q.marks for q in scorable_mod_questions)
             
             module_results_map[attempt.module_id] = {
                 "attempt_id": attempt.id,
@@ -1417,6 +1571,7 @@ def get_leaderboard_data(
                 "module_name": module_map.get(attempt.module_id, {}).get("name", "Unknown"),
                 "total_marks": actual_total_marks,
                 "marks_obtained": float(attempt.total_score) if attempt.total_score else 0,
+                "is_published": bool(attempt.is_published),
                 "proficiency_mapping": module_map.get(attempt.module_id, {}).get("proficiency_mapping"),
                 "answers": detailed_answers
             }

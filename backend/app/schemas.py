@@ -185,3 +185,10 @@ class Syllabus(SyllabusBase):
     created_at: datetime
     class Config:
         from_attributes = True
+
+class EvaluationSubmit(BaseModel):
+    scores: dict = {}
+    manual_marks: dict = {}
+    comments: Optional[str] = None
+    is_locked: bool = False
+    publish: bool = False

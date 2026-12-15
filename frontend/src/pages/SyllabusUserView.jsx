@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   FileText, ExternalLink, Download, Search, 
-  Loader2, BookOpen, Clock, ChevronLeft, User, LogOut, Home
+  Loader2, BookOpen, Clock, ChevronLeft, User, LogOut, Home, X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
@@ -14,6 +14,7 @@ const SyllabusUserView = () => {
     const [loading, setLoading] = useState(true);
     const [syllabusList, setSyllabusList] = useState([]);
     const [search, setSearch] = useState('');
+    const searchInputRef = useRef(null);
     const { user, logout } = useAuth();
     const navigate = useNavigate();
     const { showToast } = useToast();
@@ -72,13 +73,28 @@ const SyllabusUserView = () => {
                         <h2>Learning Syllabus</h2>
                         <p>Access your curriculum and learning materials below.</p>
                     </div>
-                    <div className="search-box">
-                        <Search size={18} />
+                    <div className="search-box" onClick={() => searchInputRef.current?.focus()}>
+                        <Search size={18} style={{ color: '#64748b', flexShrink: 0 }} />
                         <input 
+                            ref={searchInputRef}
                             placeholder="Find a document..." 
                             value={search}
                             onChange={(e) => setSearch(e.target.value)}
                         />
+                        {search && (
+                            <button
+                                type="button"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSearch('');
+                                    searchInputRef.current?.focus();
+                                }}
+                                style={{ background: 'none', border: 'none', color: '#94a3b8', padding: '2px', display: 'flex', alignItems: 'center', cursor: 'pointer' }}
+                                title="Clear search"
+                            >
+                                <X size={15} />
+                            </button>
+                        )}
                     </div>
                 </div>
 
@@ -190,8 +206,9 @@ const SyllabusUserView = () => {
                 .page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 40px; }
                 .header-text h2 { font-size: 32px; font-weight: 800; margin-bottom: 8px; }
                 .header-text p { color: #64748b; }
-                .search-box { display: flex; align-items: center; gap: 12px; background: white; padding: 0 16px; border-radius: 12px; border: 1px solid #e2e8f0; width: 300px; }
-                .search-box input { border: none; padding: 12px 0; outline: none; width: 100%; font-size: 14px; }
+                .search-box { display: flex; align-items: center; gap: 12px; background: white; padding: 0 16px; border-radius: 12px; border: 1px solid #e2e8f0; width: 300px; cursor: text; transition: all 0.2s; }
+                .search-box:focus-within { border-color: #007373; box-shadow: 0 0 0 4px rgba(0, 115, 115, 0.1); }
+                .search-box input { border: none !important; padding: 12px 0; outline: none !important; box-shadow: none !important; background: transparent; width: 100%; font-size: 14px; }
 
                 .syllabus-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 24px; }
                 .syllabus-card { position: relative; display: flex; flex-direction: column; padding: 32px; background: white; border-radius: 20px; transition: all 0.3s; overflow: hidden; border: 1px solid #e2e8f0; }

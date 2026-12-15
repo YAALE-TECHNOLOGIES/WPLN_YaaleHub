@@ -30,6 +30,9 @@ const AdminDashboard = () => {
   const [bulkFile, setBulkFile] = useState(null);
   const [bulkUploading, setBulkUploading] = useState(false);
   const bulkInputRef = React.useRef(null);
+  const searchInputRef = React.useRef(null);
+  const fetchAbortRef = React.useRef(null);
+  const fetchIdRef = React.useRef(0);
 
   // Pagination states
   const [page, setPage] = useState(1);
@@ -57,21 +60,31 @@ const AdminDashboard = () => {
 
   // Search input debouncer (300ms)
   useEffect(() => {
+    if (search === debouncedSearch) return;
     const handler = setTimeout(() => {
       setDebouncedSearch(search);
       setPage(1);
     }, 300);
     return () => clearTimeout(handler);
-  }, [search]);
+  }, [search, debouncedSearch]);
 
   useEffect(() => {
     if (activeTab === 'users') fetchUsers();
+    return () => {
+      if (fetchAbortRef.current) fetchAbortRef.current.abort();
+    };
   }, [activeTab, page, pageSize, debouncedSearch, userTab]);
 
   const fetchUsers = async () => {
+    if (fetchAbortRef.current) fetchAbortRef.current.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    const requestId = ++fetchIdRef.current;
+
     setLoading(true);
     try {
       const res = await api.get('/admin/users', {
+        signal: controller.signal,
         params: {
           page,
           page_size: pageSize,
@@ -79,6 +92,7 @@ const AdminDashboard = () => {
           user_tab: userTab
         }
       });
+      if (requestId !== fetchIdRef.current) return;
       
       if (res.data && typeof res.data === 'object' && 'items' in res.data) {
         // Edge case: page becomes empty due to deletion of the last item on the last page
@@ -107,10 +121,13 @@ const AdminDashboard = () => {
         setTotalPages(Math.ceil(filtered.length / pageSize) || 1);
       }
     } catch (err) {
+      if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError') return;
       console.error(err);
       showToast('Failed to fetch users', 'error');
     } finally {
-      setLoading(false);
+      if (requestId === fetchIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -277,12 +294,34 @@ const AdminDashboard = () => {
 
           <section className="user-management card">
             <div className="table-header" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '24px', flexWrap: 'wrap' }}>
+              <div className="user-header-top">
                 <h3>User Management</h3>
                 <div className="actions">
-                  <div className="search-box">
-                    <Search size={18} />
-                    <input placeholder="Search users..." value={search} onChange={(e) => setSearch(e.target.value)} />
+                  <div className="search-box" onClick={() => searchInputRef.current?.focus()}>
+                    <Search size={18} style={{ flexShrink: 0 }} />
+                    <input
+                      ref={searchInputRef}
+                      placeholder="Search users..."
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                    />
+                    {loading && <Loader2 size={16} className="spin" style={{ color: '#007373', flexShrink: 0 }} />}
+                    {search && !loading && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSearch('');
+                          setDebouncedSearch('');
+                          setPage(1);
+                          searchInputRef.current?.focus();
+                        }}
+                        style={{ background: 'none', border: 'none', color: '#94a3b8', padding: '2px', display: 'flex', alignItems: 'center', cursor: 'pointer' }}
+                        title="Clear search"
+                      >
+                        <X size={15} />
+                      </button>
+                    )}
                   </div>
                   <button onClick={() => setShowAdd(true)} className="btn-primary"><Plus size={18} /> Add User</button>
                   <button onClick={downloadTemplate} className="btn-secondary">
@@ -333,8 +372,8 @@ const AdminDashboard = () => {
                     <th>Actions</th>
                   </tr>
                 </thead>
-                <tbody>
-                  {loading ? (
+                <tbody style={{ opacity: loading && users.length > 0 ? 0.55 : 1, transition: 'opacity 0.15s ease' }}>
+                  {loading && users.length === 0 ? (
                     <tr>
                       <td colSpan={userTab === 'candidates' ? 7 : 5} style={{ textAlign: 'center', padding: '48px 0' }}>
                         <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '12px', color: '#64748b' }}>
@@ -789,7 +828,7 @@ const AdminDashboard = () => {
       )}
 
       <style>{`
-          .admin-layout { display: flex; min-height: 100vh; background: #f8fafc; font-family: 'Inter', system-ui, -apple-system, sans-serif; overflow-x: hidden; width: 100%; }
+          .admin-layout { display: flex; min-height: 100vh; background: #f8fafc; font-family: 'Inter', system-ui, -apple-system, sans-serif; overflow-x: clip; width: 100%; }
           .admin-sidebar { width: 280px; min-width: 280px; flex-shrink: 0; background: white; border-right: 1px solid #e2e8f0; display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; z-index: 50; }
           .logo-area { padding: 32px 24px; display: flex; align-items: center; gap: 14px; border-bottom: 1px solid #f1f5f9; }
           .logo-circ { width: 36px; height: 36px; background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%); color: white; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 20px; box-shadow: 0 4px 6px -1px rgba(37, 99, 235, 0.2); }
@@ -800,7 +839,7 @@ const AdminDashboard = () => {
           .side-nav button:hover { background: #f1f5f9; color: #1e293b; }
           .side-nav button.active { background: #eff6ff; color: #2563eb; font-weight: 600; }
           
-           .admin-layout { display: flex; min-height: 100vh; background: #f8fafc; font-family: 'Inter', system-ui, -apple-system, sans-serif; overflow-x: hidden; width: 100%; }
+           .admin-layout { display: flex; min-height: 100vh; background: #f8fafc; font-family: 'Inter', system-ui, -apple-system, sans-serif; overflow-x: clip; width: 100%; }
           .admin-sidebar { width: 280px; min-width: 280px; flex-shrink: 0; background: white; border-right: 1px solid #e2e8f0; display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; z-index: 50; }
           .logo-area { padding: 32px 24px; display: flex; align-items: center; gap: 14px; border-bottom: 1px solid #f1f5f9; }
           .admin-sidebar .logo-area { flex-direction: column; align-items: center; text-align: center; gap: 12px; }
@@ -818,29 +857,36 @@ const AdminDashboard = () => {
           .logout-btn { display: flex; align-items: center; gap: 12px; color: #ef4444; font-weight: 600; width: 100%; padding: 12px 16px; border-radius: 10px; transition: all 0.2s; cursor: pointer; border: none; background: none; font-size: 14px; }
           .logout-btn:hover { background: #fef2f2; }
           
-          .admin-main { flex: 1; background: #f8fafc; min-width: 0; display: flex; flex-direction: column; height: 100vh; overflow-y: auto; }
+          .admin-main { flex: 1; background: #f8fafc; min-width: 0; display: flex; flex-direction: column; min-height: 100vh; }
           .admin-top-bar { flex-shrink: 0; height: 72px; padding: 0 40px; display: flex; align-items: center; background: rgba(255, 255, 255, 0.8); backdrop-filter: blur(12px); border-bottom: 1px solid #e2e8f0; position: sticky; top: 0; z-index: 40; }
           .breadcrumb { display: flex; align-items: center; gap: 10px; color: #64748b; font-weight: 500; font-size: 14px; }
           
           .user-management { background: white; border-radius: 16px; border: 1px solid #e2e8f0; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1); overflow: hidden; display: flex; flex-direction: column; }
           .table-scroll { overflow-x: auto; width: 100%; }
-          .table-header { padding: 16px 24px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #f1f5f9; gap: 24px; }
-          .table-header h3 { font-size: 18px; font-weight: 800; color: #1e293b; white-space: nowrap; margin: 0; line-height: 1.2; }
+          .table-header { padding: 16px 24px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #f1f5f9; gap: 16px; }
+          .table-header h3 { font-size: 18px; font-weight: 800; color: #1e293b; white-space: nowrap; margin: 0; line-height: 1.2; flex-shrink: 0; }
 
           /* User Management header alignment */
-          .user-management .actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-wrap: wrap; }
-          .user-management .search-box { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid #e2e8f0; background: #f8fafc; color: #64748b; flex: 1 1 260px; max-width: 340px; }
-          .user-management .search-box input { border: none; outline: none; background: transparent; font-size: 14px; color: #1e293b; width: 100%; min-width: 140px; }
+          .user-header-top { display: flex; justify-content: space-between; align-items: center; width: 100%; gap: 16px; flex-wrap: nowrap; }
+          .user-management .actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex: 1; min-width: 0; flex-wrap: nowrap; }
+          .user-management .search-box { display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 12px; border-radius: 12px; border: 1px solid #e2e8f0; background: #f8fafc; color: #64748b; flex: 0 1 260px; min-width: 150px; cursor: text; transition: all 0.2s; }
+          .user-management .search-box:focus-within { background: white; border-color: #007373; box-shadow: 0 0 0 4px rgba(0, 115, 115, 0.1); }
+          .user-management .search-box input { border: none !important; outline: none !important; box-shadow: none !important; background: transparent; padding: 8px 0; font-size: 14px; color: #1e293b; width: 100%; min-width: 0; }
 
           .user-management .actions .btn-primary,
-          .user-management .actions .btn-secondary { height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 10px; padding: 0 18px; border-radius: 12px; font-weight: 700; font-size: 14px; cursor: pointer; white-space: nowrap; }
+          .user-management .actions .btn-secondary { height: 42px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 0 14px; border-radius: 12px; font-weight: 700; font-size: 14px; cursor: pointer; white-space: nowrap; flex-shrink: 0; }
           .user-management .actions .btn-primary { background: #007373; border: 1px solid #007373; color: white; box-shadow: 0 10px 15px -3px rgba(0, 115, 115, 0.2); }
           .user-management .actions .btn-primary:hover { filter: brightness(0.98); }
           .user-management .actions .btn-secondary { background: white; border: 1px solid #e2e8f0; color: #334155; }
           .user-management .actions .btn-secondary:hover:not(:disabled) { background: #f8fafc; }
           .user-management .actions button:disabled { opacity: 0.6; cursor: not-allowed; }
+          @media (max-width: 1200px) {
+            .user-header-top { flex-wrap: wrap; }
+            .user-management .actions { flex-wrap: wrap; justify-content: flex-start; width: 100%; }
+            .user-management .search-box { flex: 1 1 160px; max-width: none; }
+          }
           
-          .admin-container { padding: 40px; max-width: 1400px; margin: 0 auto; }
+          .admin-container { width: 100%; padding: 40px; max-width: 1400px; margin: 0 auto; }
           .stats-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; margin-bottom: 40px; }
           .stat-card { padding: 24px; background: white; border-radius: 16px; border: 1px solid #e2e8f0; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
           .stat-card h3 { color: #64748b; font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 12px; }

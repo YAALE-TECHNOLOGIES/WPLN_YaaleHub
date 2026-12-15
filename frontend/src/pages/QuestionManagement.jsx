@@ -1790,7 +1790,7 @@ const QuestionManagement = () => {
 
       {/* ══════════ STYLES ══════════ */}
       <style>{`
-        .admin-qm-layout { display: grid; grid-template-columns: 210px 1fr; min-height: 100vh; background: #f8fafc; }
+        .admin-qm-layout { display: grid; grid-template-columns: 210px 1fr; min-height: calc(100vh - 72px); background: #f8fafc; }
         .qm-sidebar { background: white; border-right: 1px solid #e2e8f0; padding: 24px 12px; }
         .sidebar-brand { display: flex; align-items: center; gap: 10px; padding: 0 12px 24px; border-bottom: 2px solid #f1f5f9; margin-bottom: 20px; }
         .brand-logo-sidebar { width: 54px; height: auto; display: block; object-fit: contain; }
