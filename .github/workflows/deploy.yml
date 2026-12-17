@@ -19,42 +19,38 @@ jobs:
           host: ${{ secrets.HOSTINGER_SERVER_IP }}
           username: root
           password: ${{ secrets.SERVER_PASSWORD }}
+          port: 22
           script: |
             set -e
             echo "🚀 Starting Deployment..."
 
-            # Navigate to project directory
-            cd /root/WPLN || { echo "Directory /root/WPLN not found"; exit 1; }
+            # 1. Navigate to live project directory
+            cd /var/www/wpln.yaaletech.in || { echo "Directory /var/www/wpln.yaaletech.in not found"; exit 1; }
 
-            echo "📥 Syncing latest code (Forcing update)..."
+            # 2. Pull latest code from GitHub
+            git config --global --add safe.directory /var/www/wpln.yaaletech.in
             git fetch origin main
             git reset --hard origin/main
 
+            # 3. Update Backend Dependencies
             echo "🐍 Setting up Backend..."
+            cd /var/www/wpln.yaaletech.in/backend
             if [ ! -d "venv" ]; then
               python3 -m venv venv
             fi
-            source venv/bin/activate
-            pip install --upgrade pip
-            pip install -r backend/requirements.txt
+            ./venv/bin/pip install --upgrade pip
+            ./venv/bin/pip install -r requirements.txt
 
-            echo "🗄️ Running Database Migrations..."
-            python backend/migrate_db.py || echo "Migration step failed"
-
+            # 4. Build Frontend
             echo "⚛️ Building Frontend..."
-            cd frontend
+            cd /var/www/wpln.yaaletech.in/frontend
             npm install
             npm run build
 
-            echo "📁 Deploying Frontend Files..."
-            mkdir -p /var/www/frontend
-            rm -rf /var/www/frontend/*
-            cp -r dist/* /var/www/frontend/
-
-            echo "🔄 Restarting Backend Service..."
-            systemctl restart backend || echo "Failed to restart backend service"
-
-            echo "🌐 Restarting Nginx..."
-            systemctl restart nginx || echo "Failed to restart nginx"
+            # 5. Fix Permissions & Restart Services
+            echo "🔄 Restarting Services..."
+            chown -R www-data:www-data /var/www/wpln.yaaletech.in
+            systemctl restart wpln-backend
+            systemctl reload nginx
 
             echo "✅ Deployment Completed Successfully!"
